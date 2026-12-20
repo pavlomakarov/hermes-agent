@@ -1,0 +1,304 @@
+services:
+  hermes:
+    image: hermes-agent:stack38-pav166-write-canary-t-64a8327f
+    container_name: hermes
+    restart: unless-stopped
+    command: ["gateway", "run"]
+
+    ports:
+      - "${OMV_LAN_IP}:9119:9119"
+      - "${OMV_LAN_IP}:8642:8642"
+
+      - "${OMV_LAN_IP}:8644:8644"
+    volumes:
+      - type: bind
+        source: /srv/hermes-managed-config/linear-broker.yaml
+        target: /etc/hermes/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - "${HERMES_DATA_DIR}:/opt/data"
+
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/coding/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/coding/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/content-creator/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/content-creator/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/gateway/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/gateway/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/gpu-queue/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/gpu-queue/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/hermes-knowledge/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/hermes-knowledge/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/home/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/home/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/home-hub/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/home-hub/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/life/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/life/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/localrouter/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/localrouter/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/media/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/media/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/mem0-integration/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/mem0-integration/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/minio-exchange/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/minio-exchange/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/omv/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/omv/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/operator/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/operator/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/pbot/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/pbot/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/project-manager/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/project-manager/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/shopping/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/shopping/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/voice-mode/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/voice-mode/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/work/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/work/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/__init__.py
+        target: /opt/data/profiles/worldnews/plugins/mem0-safe/__init__.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/dev-disk-by-uuid-YOUR-UUID/appdata/hermes/.pav75-image-provider-cf3bb25f3e43/_backend.py
+        target: /opt/data/profiles/worldnews/plugins/mem0-safe/_backend.py
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      PAV101_T02_POLICY: /opt/data/profiles/operator-epics-staging/pav101-t02-policy.json
+      HERMES_UID: "${HERMES_UID:-10000}"
+      HERMES_GID: "${HERMES_GID:-10000}"
+
+      # Dashboard with password authentication
+      HERMES_DASHBOARD: "1"
+      HERMES_DASHBOARD_HOST: "0.0.0.0"
+      HERMES_DASHBOARD_PORT: "9119"
+      HERMES_DASHBOARD_PUBLIC_URL: "http://${OMV_LAN_IP}:9119"
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: "${DASHBOARD_USER}"
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: "${DASHBOARD_PASSWORD}"
+      HERMES_DASHBOARD_BASIC_AUTH_SECRET: "${DASHBOARD_SECRET}"
+
+      # OpenAI-compatible API with key authentication
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: "0.0.0.0"
+      API_SERVER_KEY: "${API_SERVER_KEY}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - default
+      - oe-linear-broker-private
+
+networks:
+  oe-linear-broker-private:
+    external: true
