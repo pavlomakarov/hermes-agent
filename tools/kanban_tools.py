@@ -740,8 +740,10 @@ def _handle_show(args: dict, **kw) -> str:
             "comments_truncated": len(shown_comments) < len(all_comments),
             "events": [_fields(e, _EVENT_FIELDS) for e in shown_events],
             "events_total": len(all_events),
+            "events_truncated": len(shown_events) < len(all_events),
             "runs": [_fields(r, _RUN_FIELDS) for r in shown_runs],
             "runs_total": len(all_runs),
+            "runs_truncated": len(shown_runs) < len(all_runs),
         }
         if include_full or is_own_worker:
             payload["worker_context"] = kb.build_worker_context(conn, tid)
