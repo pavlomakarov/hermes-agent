@@ -127,6 +127,7 @@ class InlineToolContext:
     effective_task_id: str
     tool_call_id: Optional[str] = None
     messages: Optional[list] = None
+    admission_binding: Optional[dict[str, Any]] = None
 
 
 InlineToolExecutor = Callable[[Any, dict, InlineToolContext], Any]
@@ -452,10 +453,15 @@ def resolve_invoke_tool_executor(agent, function_name: str) -> Optional[InlineTo
     if function_name in INVOKE_TOOL_PRE_MEMORY_MANAGER_NAMES:
         return INLINE_TOOL_EXECUTORS[function_name]
     if is_memory_provider_tool(agent, function_name):
-        return lambda agent, args, ctx: agent._memory_manager.handle_tool_call(
-            function_name, args,
-            caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
-        )
+        def _dispatch_memory_tool(agent, args, ctx):
+            binding = ctx.admission_binding
+            binding_kwargs = {"admission_binding": binding} if binding is not None else {}
+            return agent._memory_manager.handle_tool_call(
+                function_name, args,
+                caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
+                **binding_kwargs,
+            )
+        return _dispatch_memory_tool
     if function_name == "message_agent":
         return None
     return INLINE_TOOL_EXECUTORS.get(function_name)

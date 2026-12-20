@@ -2912,16 +2912,32 @@ class ContextCompressor(
 
     @staticmethod
     def _dedupe_tool_results(result: list[dict[str, Any]]) -> int:
-        """Pass 1: keep the newest copy of identical tool results, back-reference older ones."""
+        """Pass 1: keep the newest copy of identical tool results and newest skill_view per skill."""
         pruned = 0
         content_hashes: set = set()
+        sv_names = skill_view_names_by_call_id(result)
+        seen_skills: set[str] = set()
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
             content = msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace"), usedforsecurity=False).hexdigest()[:12]
+            tcid = str(msg.get("tool_call_id") or "")
+            sname = sv_names.get(tcid)
+            if sname:
+                parsed = _json_dict(content)
+                if parsed.get("success") is True or "content" in parsed:
+                    skey = sname.lower()
+                    if skey in seen_skills:
+                        result[i] = {
+                            **msg,
+                            "content": f"[Superseded skill_view — newer copy of '{sname}' is already in active context]",
+                        }
+                        pruned += 1
+                        continue
+                    seen_skills.add(skey)
+            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
             if h in content_hashes:
                 result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
                 pruned += 1

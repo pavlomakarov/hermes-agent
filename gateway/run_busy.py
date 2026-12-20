@@ -816,7 +816,7 @@ class GatewayBusySessionMixin:
 
         source = event.source
         text = label_shared_sender(
-            source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+            source, text, internal=bool(getattr(event, "internal", False)), group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
         origin = {
             "platform": source.platform.value,

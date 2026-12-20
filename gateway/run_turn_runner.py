@@ -1186,10 +1186,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Safety net: a startup auto-resume event carries empty text; if the resume_pending branch
         # did not fire (freshness signals disagreed, marker cleared) we must NOT hand the model a blank
         # user turn. Restricted to resume_pending sessions so caption-less image turns are untouched.
-        if isinstance(ctx.message, str) and not ctx.message.strip() and resume_pending:
-            ctx.message = build_resume_recovery_note(
-                resume_reason, "", interactive=self._resume_note_interactive(), history=evidence(),
-                shown=agent_history)
+        # A shared-thread sender tag ("[Name] ") is added before this point, so test the text without
+        # it: otherwise the startup auto-resume reached the model as a bare "[Name]" turn (PAV-155).
+        if (isinstance(ctx.message, str) and resume_pending
+                and not re.sub(r"^\s*\[[^\]\n]{1,120}\]\s*", "", ctx.message).strip()):
+            ctx.message = build_resume_recovery_note(resume_reason, "", interactive=self._resume_note_interactive())
         return persist_override, ctx.persist_user_timestamp
 
     def _native_image_run_message(self):
@@ -1280,19 +1281,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             captured = execution_result.get()
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
-            with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
-                from gateway.response_filters import silence_allowed
-                # Where a bare marker would become the "needed a reply" warning, the agent ends a
-                # marker that follows a written reply on that reply, before transform/persistence.
-                agent._silence_marker_needs_reply = not silence_allowed(
-                    ctx.persist_user_display_kind, ctx.reply_expected)
-                if (not agent._silence_marker_needs_reply and not ctx.mute_notification_reply
-                        and ctx.source.platform == Platform.LOCAL and _accepts_keyword(agent.run_conversation, "hold_silence_reply")):
-                    kwargs["hold_silence_reply"] = True
-                try:
-                    result = agent.run_conversation(api_message, **kwargs)
-                finally:
-                    agent._silence_marker_needs_reply = False
+            from gateway.pav53_operation_admission import gateway_operation_scope
+            with gateway_operation_scope(ctx):
+                with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
+                    from gateway.response_filters import silence_allowed
+                    # Where a bare marker would become the "needed a reply" warning, the agent ends a
+                    # marker that follows a written reply on that reply, before transform/persistence.
+                    agent._silence_marker_needs_reply = not silence_allowed(
+                        ctx.persist_user_display_kind, ctx.reply_expected)
+                    try:
+                        result = agent.run_conversation(api_message, **kwargs)
+                    finally:
+                        agent._silence_marker_needs_reply = False
             if captured is not None:
                 incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
                 outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])

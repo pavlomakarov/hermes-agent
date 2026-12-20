@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -425,6 +426,43 @@ def advance_notify_cursor(
             "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE,
             (int(new_cursor), *_sub_key(task_id, platform, chat_id, thread_id)),
         )
+
+
+# Discord documents a short, non-exact nonce window. Use only the first 60s,
+# including time spent in the Discord SDK, rather than assuming indefinite dedup.
+_DISCORD_PING_WINDOW = 60
+
+
+def prepare_discord_ping(conn, *, task_id, platform, chat_id, thread_id=None,
+                         event_id, target, author, body_sha256):
+    """Reserve a durable nonce before the first network call; never renew ambiguity."""
+    key = (*_sub_key(task_id, platform, chat_id, thread_id), event_id)
+    with _kb.write_txn(conn):
+        conn.execute('''CREATE TABLE IF NOT EXISTS kanban_discord_ping_receipts (
+            task_id TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, event_id INTEGER NOT NULL REFERENCES task_events(id) ON DELETE CASCADE,
+            target TEXT NOT NULL, author TEXT NOT NULL, body_sha256 TEXT NOT NULL,
+            nonce TEXT NOT NULL, started REAL NOT NULL, message_id TEXT,
+            PRIMARY KEY(task_id, platform, chat_id, thread_id, event_id))''')
+        now = time.time()
+        conn.execute('''INSERT OR IGNORE INTO kanban_discord_ping_receipts VALUES
+            (?,?,?,?,?,?,?,?,?,?,NULL)''', (*key,target,author,body_sha256,secrets.token_hex(12),now))
+        row = conn.execute('''SELECT target,author,body_sha256,nonce,started,message_id
+            FROM kanban_discord_ping_receipts ''' + _SUB_KEY_WHERE + ' AND event_id=?', key).fetchone()
+        remaining = row[4] + _DISCORD_PING_WINDOW - now
+        if tuple(row[:3]) != (target,author,body_sha256) or (row[5] is None and not 0 < remaining <= _DISCORD_PING_WINDOW):
+            return None
+        return row[3], remaining, row[5]
+
+
+def confirm_discord_ping(conn, *, task_id, platform, chat_id, thread_id=None,
+                         event_id, nonce, message_id):
+    with _kb.write_txn(conn):
+        cur = conn.execute('UPDATE kanban_discord_ping_receipts SET message_id=? ' + _SUB_KEY_WHERE +
+                           ' AND event_id=? AND nonce=? AND (message_id IS NULL OR message_id=?)',
+                           (message_id,*_sub_key(task_id,platform,chat_id,thread_id),event_id,nonce,message_id))
+        if cur.rowcount != 1:
+            raise RuntimeError('Discord notification receipt mismatch')
 
 
 def record_notify_ping(

@@ -163,6 +163,8 @@ _SPECS = [
                   "newlines or flag-like lines survive shell quoting. "
                   "Mutually exclusive with --body."),
         _arg("--assignee", help="Profile name to assign"),
+        _arg("--outcome-key", help="Explicit outcome key for shadow diagnostics"),
+        _arg("--activity-class", help="Explicit activity class for shadow diagnostics"),
         _arg("--parent", action="append", default=[], help="Parent task id (repeatable)"),
         _arg("--workspace",
              help="scratch | worktree | worktree:<path> | dir:<path> (default: scratch; "
@@ -348,6 +350,13 @@ _SPECS = [
         _TASK_IDS,
         _reason("Optional reason/note — recorded as a comment before reopening. Quote multi-word reasons."),
     ], help="Send one or more review tasks back for changes (review -> ready/todo)"),
+    _cmd("reopen", [
+        _TASK_ID,
+        _arg("--reason", required=True, help="Reason recorded in the status event"),
+        _arg("--triage", action="store_true", help="Reopen for triage instead of requesting dispatch"),
+        _arg("--dry-run", action="store_true", help="Check the transition without changing the task"),
+        _arg("--json", action="store_true", help="Emit machine-readable result"),
+    ], help="Reopen a done task as ready or dependency-gated todo (standalone CLI)"),
     _cmd("promote", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Audit-trail reason (recorded on the task_events row)"),

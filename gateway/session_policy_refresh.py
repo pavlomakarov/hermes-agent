@@ -288,11 +288,31 @@ def drop_session_terminal(authority, ref):
         cleanup_vm(key)
 
 
+async def drop_session_terminal_async(authority, ref):
+    """Async policy lifecycle boundary: complete terminal teardown off-loop before publishing."""
+    from gateway.session_authorities import owner_scope
+    from gateway.session_persistence import authority_persistence
+    from tools.terminal_tool import _qualify_task_key, clear_session_cwd
+    from tools.terminal_tool_lifecycle import cleanup_vm_async
+    ids = {ref.session_id, authority_persistence(authority).bindings.receipt(ref.session_id).current_target}
+    route = authority.sessions[ref.session_id].route
+    from gateway.session_policy import unbind_turn_workspace
+    with owner_scope(authority):
+        keys = {_qualify_task_key(key) for key in (f'session:{route}', *ids)}
+        for key in (route, *ids):
+            unbind_turn_workspace(key)
+            clear_session_cwd(key)
+        from gateway.session_terminal_cwd import forget_turn_cwd
+        forget_turn_cwd(authority.runner, route)
+    for key in keys:
+        await cleanup_vm_async(key)
+
+
 async def _publish(authority, ref, moved=False):
     from gateway.session_local import publish_local_policy, publish_local_session_info
     if moved:  # before the drain can run a turn on the new binding with the old environment
         try:
-            await asyncio.to_thread(drop_session_terminal, authority, ref)
+            await drop_session_terminal_async(authority, ref)
         except Exception:  # health: allow BLE001 -- the policy is committed: a failed cleanup must still publish it
             # Unpublished, restore refuses the stored/live pair and a retry sees nothing moved.
             logger.warning('Session %s refreshed without dropping its terminal environment', ref.session_id,

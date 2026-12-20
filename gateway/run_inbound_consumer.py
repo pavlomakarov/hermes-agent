@@ -40,10 +40,13 @@ async def run_post_admission_hook(
             from hermes_cli.lifecycle import ainvoke_hook, has_hook
             if not has_hook(POST_ADMISSION_HOOK):
                 return False, None
+            admitted_source = source.to_dict()
+            admitted_source["is_bot"] = source.is_bot
+            admitted_source["via_relay"] = source.delivered_via_upstream_relay
             results = await ainvoke_hook(
                 POST_ADMISSION_HOOK, session_key=session_key,
                 platform=source.platform.value if source.platform else "",
-                source=source.to_dict(), message_id=event.message_id, text=event.text or "",
+                source=admitted_source, message_id=event.message_id, text=event.text or "",
             )
     except asyncio.CancelledError:
         raise

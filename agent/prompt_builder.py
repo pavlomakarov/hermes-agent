@@ -355,7 +355,9 @@ TOOL_USE_ENFORCEMENT_GUIDANCE = (
     "Keep working until the task is actually complete. Do not stop with a summary of what you plan to do next time. If "
     "you have tools available that can accomplish the task, use them instead of telling the user what you would do.\n"
     "Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the "
-    "user. Responses that only describe intentions without acting are not acceptable."
+    "user. Responses that only describe intentions without acting are not acceptable.\n"
+    "For `read_file`, search first and read targeted slices (`offset`/`limit`) for single files or edits; "
+    "only use `delegate_task` for broad multi-file or large-log exploration where a summary and file/line pointers suffice."
 )
 
 # "muse" = Meta Muse Spark: on defaults it answers in prose with 0 tool calls and the turn closes on
@@ -1408,23 +1410,20 @@ def _render_skills_index(
         )
     return (
         "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        "Before replying, scan the skills below. When a skill clearly covers the task or the tool/system "
+        "you are about to use, load it with skill_view(name) and follow it: skills hold the user's "
+        "conventions, endpoints and proven workflows, and they beat improvising with basic tools like "
+        f"{_basic_tools}. Don't load skills that only share a keyword with the task. Reuse a skill already "
+        "loaded in this conversation instead of loading it again, and open its reference files only when "
+        "the step needs them.\n"
+        "If a loaded skill was wrong or missing a step you needed, patch it with skill_manage(action='patch') "
+        "as a short lesson once the requested work is done. Never make a policy rewrite a prerequisite for "
+        "delivering what the user asked. After difficult/iterative tasks, offer to save the workflow as a skill.\n"
         "\n"
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"
         "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
+        "Proceed without loading a skill when none clearly covers the task."
         + hidden_note
     )
 

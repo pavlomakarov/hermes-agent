@@ -369,9 +369,15 @@ prepares its small, locked runtime before resolving application dependencies.
 Its project is independent of the application workspace: a broken application
 dependency must not prevent the dependency manager from starting.
 
-uv is a private PM implementation detail. Application code, setup flows, and
-build callers request Python operations, not uv executables or command arguments.
-Do not mutate a Hermes environment with raw pip or uv commands.
+uv is a private implementation detail when PM manages Hermes tool and runtime
+environments. Application code, setup flows, and build callers request Python
+operations from PM, not raw uv commands. Do not mutate a PM-built environment
+with pip or uv.
+
+Contributors may use uv for a separate, repo-local `.venv` for source development,
+created from the committed lock as described in the [contributor guide](../developer-guide/contributing.md#local-source-venv).
+That ignored environment is not a PM tool store, shipped runtime, or release/build
+environment.
 
 PM's runtime contains `ruamel.yaml`, `packaging`, `tomli-w`, and `truststore`, not the application
 dependency tree. CLI commands and application-requested installs and repairs run

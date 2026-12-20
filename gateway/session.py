@@ -682,13 +682,15 @@ def is_shared_multi_user_session(
 
 def label_shared_sender(
     source: SessionSource, text: str, *, group_sessions_per_user: bool = True,
-    thread_sessions_per_user: bool = False,
+    thread_sessions_per_user: bool = False, internal: bool = False,
 ) -> str:
     """``[Name] text`` in a session shared across participants, so the agent can tell who spoke; the
     same label whether the message opens a turn or lands mid-turn (steer / redirect). Display names
     are attacker-influenceable: newlines and control characters are neutralized, or a hostile name
     masquerades as a markdown section. On Slack the speaker's verifiable ``<@U…>`` id rides along, a
     trusted target for "mention me" (#17916)."""
+    if internal:
+        return f"[System] {text}"
     if not (source.user_name and is_shared_multi_user_session(
             source, group_sessions_per_user=group_sessions_per_user,
             thread_sessions_per_user=thread_sessions_per_user)):

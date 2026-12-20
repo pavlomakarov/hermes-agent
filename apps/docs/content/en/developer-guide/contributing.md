@@ -149,13 +149,32 @@ Choose the highest (least-footprint) rung that correctly solves the problem:
 | -------------------- | --------------------------------------------------------------------------------------------- |
 | **Git**              | With the `git-lfs` extension installed                                                        |
 | **Python 3.14** | Current development uses PM's pinned interpreter. The broader `>=3.11,<3.15` package metadata keeps old updaters working, not the current runtime on older Python. |
+| **uv** | Optional for the repo-local source venv; [installation guide](https://docs.astral.sh/uv/getting-started/installation/) |
 | **Node.js** | Use the PM pin or a version accepted by root `package.json` engines |
 | **pnpm** | Exactly the `pm/lock.json` pin; `source ./activate` provides it |
 
+### Local source venv with uv {#local-source-venv}
+
+For Python source development and tests, create a separate repo-local environment from the committed `uv.lock`:
+
+```bash
+uv venv --python 3.14 .venv
+uv sync --locked --group dev --group test
+```
+
+`uv venv` creates the environment; `uv sync` installs the project and its `dev` and `test` groups. `--locked` uses the committed lock and refuses to rewrite it. The root `.venv/` is already ignored by Git: do not commit it or use it as a PM tool store, shipped runtime, or release/build environment.
+
+Activation is optional. Use `source .venv/bin/activate` on POSIX or `. .\.venv\Scripts\Activate.ps1` in PowerShell, or invoke tools with `uv run`. The test runner clears `PYTHONPATH`. From a shell without PM activation, select the uv environment explicitly on POSIX:
+
+```bash
+HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh <test-path>
+```
+
+PM activation takes precedence; deactivate it before using this uv environment. For tests that need optional feature dependencies, repeat `uv sync --locked --group dev --group test --extra <feature>`; use `--extra all` only when the full optional set is needed. Update dependencies through the repository lock workflow (`just lock` / `hermes pm lock`), not `uv lock`.
+
 ### PM developer environment
 
-Use the [PM developer workflow](../reference/package-management.md#developer-workflow) for preparation, activation, everyday commands,
-dependency changes, and test environments. Select your development
+Use the [PM developer workflow](../reference/package-management.md#developer-workflow) for PM-managed setup, activation, dependencies, and toolchain/runtime work. For isolated local Python source work and tests, use the uv workflow above. Select your development
 home before setup so experimental code does not migrate production data.
 
 Activate from the repository root in each new shell. Activation prepares the
@@ -248,8 +267,7 @@ path. Set `HERMES_PYTHON` to that environment's interpreter:
 - POSIX: `export HERMES_PYTHON="/absolute/path/to/hermes-dev/bin/python"`
 - PowerShell: `$env:HERMES_PYTHON = 'C:\absolute\path\to\hermes-dev\Scripts\python.exe'`
 
-The canonical runner discovers repository `.venv` automatically. It clears
-`PYTHONPATH`, so pytest must be installed in the interpreter's own environment.
+For a PM-built repository `.venv`, the canonical runner discovers it automatically. For a uv-built `.venv`, set `HERMES_PYTHON` explicitly as shown above. The runner clears `PYTHONPATH`, so pytest and test dependencies must be installed in the selected interpreter.
 This test environment does not replace PM's application selection or tool
 store. Do not point a bundled app at it or install into an MSIX payload.
 

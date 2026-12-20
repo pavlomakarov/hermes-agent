@@ -13,6 +13,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
@@ -610,6 +611,35 @@ class MemoryManager:
 
     def has_tool(self, tool_name: str) -> bool:
         return tool_name in self._tool_to_provider
+
+    def issue_operation_binding(
+        self, tool_name: str, args: dict[str, Any], *, actor: str, turn: str, call_id: str, operation_id: str,
+    ) -> dict | None:
+        """Request a read-only binding from the selected provider for a trusted Gateway call."""
+        if tool_name not in {"mem0_update", "mem0_delete"} or type(args) is not dict:
+            return None
+        required = {"memory_id", "text"} if tool_name == "mem0_update" else {"memory_id"}
+        if set(args) != required or type(args.get("memory_id")) is not str or not args["memory_id"]:
+            return None
+        if tool_name == "mem0_update" and type(args.get("text")) is not str:
+            return None
+        if any(type(value) is not str or not value.strip() for value in (actor, turn, call_id, operation_id)):
+            return None
+        try:
+            uuid.UUID(operation_id)
+        except (ValueError, TypeError, AttributeError):
+            return None
+        provider = self._tool_to_provider.get(tool_name)
+        issuer = getattr(provider, "issue_operation_binding", None) if provider is not None else None
+        if not callable(issuer):
+            return None
+        scope = caller_scope(self._bound_scope, f"operation binding {tool_name}")
+        if scope is None:
+            return None
+        result = issuer(
+            tool_name, args, actor=actor, turn=turn, call_id=call_id, operation_id=operation_id,
+        )
+        return result if type(result) is dict else None
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         """Route a tool call to its provider; returns a JSON string (tool_error on failure)."""
