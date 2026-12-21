@@ -1225,6 +1225,53 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         return False, False
         return True, role_authorized
 
+    @staticmethod
+    def _is_composio_thread_report(message: Any) -> bool:
+        author = getattr(message, "author", None)
+        return (
+            isinstance(getattr(message, "channel", None), discord.Thread)
+            and getattr(message, "guild", None) is not None
+            and getattr(message, "webhook_id", None) is None
+            and getattr(author, "bot", False) is True
+            and getattr(author, "id", None) == 1501160137694642207
+        )
+
+    async def _receive_composio_thread_report(self, message: Any) -> bool:
+        # Evidence only: never call _handle_message or submit a Gateway turn.
+        if message.author == self._client.user or message.type not in {
+            discord.MessageType.default, discord.MessageType.reply,
+        }:
+            return False
+        self._refresh_live_gates()
+        if self._get_allow_bots() == "none":
+            return False
+        parent = self._get_parent_channel_id(message.channel)
+        if not parent:
+            return False
+        keys = self._discord_channel_keys(message, parent)
+        allowed = self._get_allowed_channels()
+        ignored = self._get_ignored_channels()
+        if (allowed and "*" not in allowed and not (keys & allowed)) or "*" in ignored or keys & ignored:
+            return False
+        mid = getattr(message, "id", None)
+        if type(mid) is not int or mid <= 0:
+            return False
+        if not (getattr(message, "content", "").strip() or getattr(message, "attachments", ())):
+            return False
+        if self._dedup.is_duplicate(str(mid)):
+            return False
+        # Keep the report in Discord for existing same-thread history backfill. Only
+        # emit a reaction (no content echo, bot-message loop, tools, commands, or writes).
+        # Check provider reaction state too, for event replay across process restarts.
+        if not any(str(r.emoji) == "👀" and r.me for r in getattr(message, "reactions", ())):
+            try:
+                await message.add_reaction("👀")
+            except discord.HTTPException as exc:
+                logger.warning("[%s] Composio report %s: reaction failed (HTTP %s)", self.name, mid, exc.status)
+                return False
+        logger.info("[%s] Composio report acknowledged: thread=%s message=%s", self.name, message.channel.id, mid)
+        return True
+
     async def _dispatch_discord_message(self, message: Any) -> bool:
         """Apply Discord ingress policy and dispatch one live event."""
         if not self._ready_event.is_set():
@@ -1232,6 +1279,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await asyncio.wait_for(self._ready_event.wait(), timeout=30.0)
             except TimeoutError:
                 pass
+        if self._is_composio_thread_report(message):
+            return await self._receive_composio_thread_report(message)
         admitted, role_authorized = self._discord_message_admission(message, claim=True)
         if not admitted:
             return False
@@ -2050,6 +2099,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     async def _dispatch_recovered_message(self, message: Any) -> bool:
         """Run one recovered message through the live Discord ingress gates."""
+        if self._is_composio_thread_report(message):
+            return await self._receive_composio_thread_report(message)
         if not isinstance(message.channel, discord.DMChannel):
             parent_id = self._get_parent_channel_id(message.channel)
             channel_keys = self._discord_channel_keys(message, parent_id)
@@ -2515,6 +2566,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.debug("Could not build reply-to reference: %s", e)
             return None
 
+    def kanban_nonce_author(self) -> str | None:
+        """Discord nonce enforcement is scoped to the sending bot identity."""
+        user_id = getattr(getattr(self._client, 'user', None), 'id', None)
+        return str(user_id) if user_id else None
+
     async def send(
         self,
         chat_id: str,
@@ -2550,12 +2606,21 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 channel = await self._resolve_channel(chat_id)
                 if not channel:
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
+            nonce = metadata.get('_kanban_discord_nonce') if metadata else None
+            if nonce is not None and (not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{24}',nonce)
+                or metadata.get('_kanban_discord_author') != self.kanban_nonce_author()
+                or str(getattr(channel,'id','')) != str(thread_id or chat_id)
+                or self._is_forum_parent(channel)):
+                return SendResult(success=False,error='Discord nonce route mismatch or unsupported forum parent')
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+            if nonce is not None and len(chunks) != 1:
+                return SendResult(success=False,error='Discord nonce notification must fit one message')
+            nonce_kwargs = {'nonce':nonce} if nonce is not None else {}
             message_ids = []
             reference = self._reply_reference_for_send(reply_to, channel)
             for i, chunk in enumerate(chunks):
@@ -2564,7 +2629,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await _elvea_discord_io(channel, "send", None, channel.send, content=chunk, reference=chunk_reference, **nonce_kwargs)
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -2572,7 +2637,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        msg = await _elvea_discord_io(channel, "send", None, channel.send, content=chunk, reference=None, **nonce_kwargs)
                     else:
                         raise
                 message_ids.append(str(msg.id))

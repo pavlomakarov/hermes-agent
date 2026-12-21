@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sqlite3
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -18,7 +19,9 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger("gateway.run")
 
 
-def _run_in_fresh_context(func: Callable[..., Any], /, *args: Any) -> Any:
+def _run_in_fresh_context(
+    func: Callable[..., Any], /, *args: Any, kanban_home: Path | None = None,
+) -> Any:
     """Run *func* in an empty ``Context`` so request-local ContextVars stay behind.
 
     ``asyncio.to_thread`` copies the caller's context; a lingering
@@ -26,12 +29,21 @@ def _run_in_fresh_context(func: Callable[..., Any], /, *args: Any) -> Any:
     these process-owned writers. An empty Context keeps the DB guard intact
     for real children without exempting dispatcher writes.
     """
-    return Context().run(func, *args)
+    def invoke() -> Any:
+        if kanban_home is None:
+            return func(*args)
+        from hermes_cli import kanban_db
+        with kanban_db.kanban_home_scope(kanban_home):
+            return func(*args)
+
+    return Context().run(invoke)
 
 
 async def _to_thread_process_service(func: Callable[..., Any], /, *args: Any) -> Any:
-    """Offload blocking process-service work without inheriting request ContextVars."""
-    return await asyncio.to_thread(_run_in_fresh_context, func, *args)
+    """Offload blocking work without request ContextVars, preserving only the scoped Kanban root."""
+    from hermes_cli import kanban_db
+    home = kanban_db.scoped_kanban_home()
+    return await asyncio.to_thread(_run_in_fresh_context, func, *args, kanban_home=home)
 
 
 def _list_boards(kb: Any) -> list:
@@ -40,6 +52,88 @@ def _list_boards(kb: Any) -> list:
         return kb.list_boards(include_archived=False)
     except Exception:
         return [kb.read_board_metadata(kb.DEFAULT_BOARD)]
+
+
+def _profile_kanban_targets(
+    runner: Any, *, fail_closed: bool = False, enable_key: Optional[str] = None,
+) -> list[tuple[str, Path, Path, dict]]:
+    """Return one watcher target per effective root, preferring the active profile among enabled candidates."""
+    from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
+    from hermes_cli import kanban_db
+
+    config = getattr(runner, "config", None)
+    active_name = getattr(runner, "_active_profile_name", lambda: "default")() or "default"
+    active_home = getattr(runner, "_hermes_home", None)
+    if not active_home:
+        from hermes_constants import get_hermes_home
+        active_home = str(get_hermes_home())
+    if getattr(config, "multiplex_profiles", False):
+        homes = list(_multiplex_profile_homes(config))
+        if active_home and not any(name == active_name for name, _home in homes):
+            homes.insert(0, (active_name, Path(active_home)))
+    else:
+        if not active_home:
+            return []
+        homes = [(active_name, Path(active_home))]
+    homes.sort(key=lambda item: item[0] != active_name)
+
+    grouped: dict[str, list[tuple[str, Path, Path, dict]]] = {}
+    for name, raw_home in homes:
+        profile_home = Path(raw_home).resolve()
+        try:
+            with _profile_runtime_scope(profile_home, hydrate_secrets=False):
+                from hermes_cli.config import load_config
+                profile_config = load_config()
+                root = kanban_db.kanban_home().resolve()
+        except Exception as exc:
+            if fail_closed:
+                raise RuntimeError(f"Kanban scope is unusable for profile {name}") from exc
+            logger.warning("kanban watcher: skipping profile %s with unusable Kanban scope (%s)", name, exc)
+            continue
+        root_key = str(root)
+        grouped.setdefault(root_key, []).append(
+            (str(name), profile_home, root, profile_config if isinstance(profile_config, dict) else {}),
+        )
+
+    targets: list[tuple[str, Path, Path, dict]] = []
+    for candidates in grouped.values():
+        eligible = candidates
+        if enable_key:
+            eligible = []
+            for candidate in candidates:
+                kanban_cfg = candidate[3].get("kanban", {})
+                enabled = not isinstance(kanban_cfg, dict) or kanban_cfg.get(enable_key, True)
+                if enabled:
+                    eligible.append(candidate)
+        if eligible:
+            targets.append(eligible[0])
+    return targets
+
+
+def _has_due_kanban_work(runner: Any) -> bool:
+    """Fail closed if any effective profile board contains dispatcher work."""
+    from hermes_cli import kanban_db
+
+    targets = _profile_kanban_targets(runner, fail_closed=True)
+    if not targets:
+        raise RuntimeError("no usable profile Kanban scope for scale-to-zero check")
+    statuses = ("scheduled", "ready", "running", "review")
+    marks = ",".join("?" for _ in statuses)
+    for _profile, _profile_home, root, _config in targets:
+        with kanban_db.kanban_home_scope(root):
+            for meta in kanban_db.list_boards(include_archived=False):
+                slug = meta.get("slug") or kanban_db.DEFAULT_BOARD
+                path = kanban_db.kanban_db_path(board=slug)
+                if not path.is_file():
+                    continue
+                uri = path.resolve().as_uri() + "?mode=ro"
+                with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                    if conn.execute(
+                        f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
+                        statuses,
+                    ).fetchone():
+                        return True
+    return False
 
 
 def _board_slugs(kb: Any) -> list:
@@ -70,7 +164,6 @@ def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
     elif value is not None:
         logger.info("kanban dispatcher: %s=%d", key, value)
     return value
-
 
 def _resolve_auto_decompose_settings(load_config: Callable[[], Any]) -> tuple[bool, int]:
     """Live (enabled, per_tick) auto-decompose settings, re-read every dispatcher tick.
@@ -104,6 +197,12 @@ def _gc_retention_days() -> int:
         return int(((load_config() or {}).get("kanban") or {}).get("done_sub_retention_days", 30))
     except Exception:
         return 30
+
+
+def _kanban_lifecycle_draining(runner: Any) -> bool:
+    # Gateway-owned state, not the subscriber/board profile's current home.
+    return bool(getattr(runner, '_draining', False) or
+                getattr(runner, '_external_drain_active', False))
 
 
 def _kanban_dispatch_allowed() -> bool:

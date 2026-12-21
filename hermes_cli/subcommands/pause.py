@@ -9,6 +9,32 @@ notice. ``resume`` removes it and operation resumes on the next tick — no rest
 from __future__ import annotations
 
 import argparse
+import os
+import sqlite3
+import sys
+from contextlib import closing
+
+
+def _board_claims(paused: bool) -> int:
+    """Change only the selected, already initialized board's claim fence."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        print("Board claim control is unavailable to dispatched workers.", file=sys.stderr)
+        return 1
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _schema_is_present
+
+    try:
+        path = kb.kanban_db_path().resolve(strict=True)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None)) as conn:
+            if not _schema_is_present(conn):
+                raise ValueError("selected board is not initialized")
+            kb.set_claim_pause(conn, paused)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"Could not update the board claim fence: {exc}", file=sys.stderr)
+        return 1
+    state = "paused" if paused else "fence cleared"
+    print(f"Board claims: {state} ({path}). ESTOP unchanged.")
+    return 0
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -16,6 +42,11 @@ def cmd_pause(args: argparse.Namespace) -> int:
     from agent.estop import engage, get_state, is_engaged
 
     reason = getattr(args, "reason", None)
+    if getattr(args, "board_claims", False):
+        if reason is not None:
+            print("--reason is only supported for ESTOP.", file=sys.stderr)
+            return 1
+        return _board_claims(True)
     already = is_engaged()
     path = engage(reason=reason)
     state = get_state() or {}
@@ -34,6 +65,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     """Disengage the global emergency stop."""
     from agent.estop import disengage, sentinel_path
 
+    if getattr(args, "board_claims", False):
+        return _board_claims(False)
     if disengage():
         print("▶️  Hermes resumed — dispatch picks up on the next tick.")
     else:
@@ -52,9 +85,11 @@ def build_pause_parser(subparsers) -> None:
             "running finish; in-flight work is never killed.")
     pause_parser.add_argument(
         "--reason", default=None, help="Optional reason stored in the sentinel and shown to users")
+    pause_parser.add_argument("--board-claims", action="store_true", help="Control only the selected board claim fence")
     pause_parser.set_defaults(func=cmd_pause)
 
     resume_parser = subparsers.add_parser(
         "resume", help="Lift the emergency stop set by `hermes pause`",
         description="Remove the ESTOP sentinel; dispatch resumes on the next tick.")
+    resume_parser.add_argument("--board-claims", action="store_true", help="Control only the selected board claim fence")
     resume_parser.set_defaults(func=cmd_resume)

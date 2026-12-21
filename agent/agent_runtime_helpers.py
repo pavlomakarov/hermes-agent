@@ -1986,7 +1986,8 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                  pre_tool_block_checked: bool = False,
                  skip_tool_request_middleware: bool = False,
                  tool_request_middleware_trace: Optional[list[dict[str, Any]]] = None,
-                 skip_tool_execution_middleware: bool = False) -> str:
+                 skip_tool_execution_middleware: bool = False,
+                 admission_binding: Optional[dict[str, Any]] = None) -> str:
     """Invoke a single tool (agent-level or registry-dispatched) and return the result string;
     no display logic. Used by the concurrent path; the sequential path keeps its own inline
     invocation for display."""
@@ -2021,7 +2022,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     tool_start_time = time.monotonic()
     inline_executor = resolve_invoke_tool_executor(agent, function_name)
     if inline_executor is not None:
-        inline_ctx = InlineToolContext(effective_task_id=effective_task_id, tool_call_id=tool_call_id, messages=messages)
+        inline_ctx = InlineToolContext(
+            effective_task_id=effective_task_id, tool_call_id=tool_call_id, messages=messages,
+            admission_binding=admission_binding,
+        )
 
         def _execute(next_args: dict) -> Any:
             call_args = next_args if isinstance(next_args, dict) else function_args

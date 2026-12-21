@@ -286,6 +286,7 @@ class _ToolCallRef:
     task_id: str
     call_id: str
     trace: list
+    admission_binding: Optional[dict[str, Any]] = None
 
     def middleware_kwargs(self) -> dict[str, Any]:
         """Keyword form ``_run_agent_tool_execution_middleware`` (and tests patching it) expect."""
@@ -445,9 +446,13 @@ class _ParsedCall:
     middleware_trace: list
     parse_error: Optional[str]
     scope_block: Optional[str]
+    admission_binding: Optional[dict[str, Any]] = None
 
     def ref(self, task_id: str) -> _ToolCallRef:
-        return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace)
+        return _ToolCallRef(
+            self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace,
+            admission_binding=self.admission_binding,
+        )
 
 
 def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _ParsedCall:
@@ -456,7 +461,9 @@ def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _Parse
     scope_block = None
     if parse_error is None:
         name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
-    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block)
+    from agent.operation_admission import current_operation_binding
+    admission_binding = current_operation_binding(_pairing_tool_call_id(tool_call))
+    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block, admission_binding)
 
 
 @dataclass
@@ -1388,6 +1395,7 @@ class _ConcurrentBatch:
                 execute=lambda next_args: agent._invoke_tool(
                     ref.name, next_args, ref.task_id, ref.call_id,
                     messages=self.messages,
+                    admission_binding=ref.admission_binding,
                     pre_tool_block_checked=True,
                     skip_tool_request_middleware=True,
                     skip_tool_execution_middleware=True,
@@ -1718,10 +1726,13 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
         )
     if is_memory_provider_tool(agent, function_name):
         # Memory-provider tools (hindsight_retain, honcho_search, ...) are not in the registry.
+        binding = ref.admission_binding
+        binding_kwargs = {"admission_binding": binding} if binding is not None else {}
         return _SequentialDispatch(
             execute=lambda next_args: agent._memory_manager.handle_tool_call(
                 function_name, next_args,
                 caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
+                **binding_kwargs,
             ),
             spinner=_start_quiet_tool_spinner(agent, function_name, function_args),
             error_result=lambda e: json.dumps({"error": f"Memory tool '{function_name}' failed: {e}"}),

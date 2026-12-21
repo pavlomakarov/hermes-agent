@@ -734,11 +734,13 @@ def pruned_archive_refs(rows: Any) -> set[str]:
     return {ref for ref in archive_refs_in_text(*map(_row_text, rows)) if ref.startswith(PRUNED_SUBDIR + "/")}
 
 
-def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str:
-    """The *named* archives no row of *kept* (the committed transcript, summary included) points at, as a
-    deterministic list to append to the committed summary; ``""`` when none. The generated summary may drop
-    a pointer: this list keeps the model's recovery path, and the reference the retention sweep reads,
-    whatever the summarizer wrote."""
+ARCHIVE_LIST_MAX_ENTRIES = 20
+
+
+def archive_list_for_summary(
+    named: set[str], kept: list[dict[str, Any]], *, max_entries: int = ARCHIVE_LIST_MAX_ENTRIES,
+) -> str:
+    """List named archives not referenced by committed rows, capped to avoid unbounded summaries."""
     from hermes_constants import get_hermes_home
 
     missing = named - pruned_archive_refs(kept)
@@ -746,7 +748,16 @@ def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str
         return ""
     home = get_hermes_home()
     paths = [path for ref in sorted(missing) if (path := _archive_stub_path(str(home / ref)))]
-    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(f"\n- {path}" for path in paths) if paths else ""
+    omitted = 0
+    if max_entries > 0 and len(paths) > max_entries:
+        omitted = len(paths) - max_entries
+        paths = paths[-max_entries:]
+    if not paths:
+        return ""
+    body = "".join(f"\n- {path}" for path in paths)
+    if omitted:
+        body += f"\n- (... {omitted} earlier archived tool output file(s) omitted; use session_search to locate)"
+    return "\n\n" + ARCHIVE_LIST_HEADING + body
 
 
 def discard_archives(paths: list[str]) -> None:

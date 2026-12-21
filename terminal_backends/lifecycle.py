@@ -8,6 +8,7 @@ so ``tools.terminal_tool.<name>`` keeps resolving (and monkeypatching) as before
 """
 
 import logging
+import asyncio
 import sys
 import inspect
 import threading
@@ -364,6 +365,32 @@ def cleanup_all_environments():
     if cleaned > 0:
         logger.info("Cleaned %d environments", cleaned)
     return cleaned
+
+
+_async_cleanup_lock = threading.Lock()
+_async_cleanup_tasks: dict[tuple[int, str], asyncio.Task] = {}
+
+
+async def cleanup_vm_async(task_id: str, *, force_remove: bool = False):
+    """Await VM teardown without blocking the event loop; cancellation cannot cancel teardown.
+
+    A cancelled waiter leaves the owned task registered. A later caller can await the same result;
+    a failure propagates and is never reported as successful cleanup.
+    """
+    loop = asyncio.get_running_loop()
+    key = (id(loop), str(task_id))
+    with _async_cleanup_lock:
+        task = _async_cleanup_tasks.get(key)
+        if task is None or task.done():
+            task = loop.create_task(asyncio.to_thread(cleanup_vm, task_id, force_remove=force_remove))
+            _async_cleanup_tasks[key] = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if task.done():
+            with _async_cleanup_lock:
+                if _async_cleanup_tasks.get(key) is task:
+                    _async_cleanup_tasks.pop(key, None)
 
 
 def cleanup_vm(task_id: str, *, force_remove: bool = False):

@@ -690,7 +690,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
-    """Full task state: row, parents, children, comments, runs, last 50 events."""
+    """Task state: row, parents, children, recent comments/events/runs (full via include_full=true)."""
     tid = _default_task_id(args.get("task_id"))
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
@@ -703,9 +703,31 @@ def _handle_show(args: dict, **kw) -> str:
                 "task to show by default. Call kanban_list to see task ids on "
                 "the board, then kanban_show(task_id=<id>) for full state."),
         })
+    include_full = _parse_bool_arg(args, "include_full")
+    def _cap(key: str, default: int, hi: int) -> int:
+        raw = args.get(key)
+        if raw is None:
+            return hi if include_full else default
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            return default
+        return max(0, min(v, hi))
+
+    c_lim = _cap("comments_limit", 10, 200)
+    e_lim = _cap("events_limit", 10, 50)
+    r_lim = _cap("runs_limit", 5, 50)
+    is_own_worker = bool(os.environ.get("HERMES_KANBAN_TASK")) and os.environ.get("HERMES_KANBAN_TASK") == tid
+
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
+        all_comments = kb.list_comments(conn, tid)
+        all_events = kb.list_events(conn, tid)
+        all_runs = kb.list_runs(conn, tid)
+        shown_comments = all_comments if include_full else (all_comments[-c_lim:] if c_lim else [])
+        shown_events = all_events[-50:] if include_full else (all_events[-e_lim:] if e_lim else [])
+        shown_runs = all_runs if include_full else (all_runs[-r_lim:] if r_lim else [])
+        payload = {
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
@@ -713,12 +735,21 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
-            # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
-            "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
-            # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)})
+            "comments": [_fields(c, _COMMENT_FIELDS) for c in shown_comments],
+            "comments_total": len(all_comments),
+            "comments_truncated": len(shown_comments) < len(all_comments),
+            "events": [_fields(e, _EVENT_FIELDS) for e in shown_events],
+            "events_total": len(all_events),
+            "events_truncated": len(shown_events) < len(all_events),
+            "runs": [_fields(r, _RUN_FIELDS) for r in shown_runs],
+            "runs_total": len(all_runs),
+            "runs_truncated": len(shown_runs) < len(all_runs),
+        }
+        if include_full or is_own_worker:
+            payload["worker_context"] = kb.build_worker_context(conn, tid)
+        else:
+            payload["worker_context_omitted"] = True
+        return json.dumps(payload)
 
 
 @_kanban_handler("kanban_list")
@@ -805,6 +836,8 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"in-flight (no state change). Retry kanban_complete with the same "
                 f"summary/metadata and either drop these ids from created_cards, or pass "
                 f"created_cards=[] to skip the card-claim check entirely.")
+        except kb.DeliveryCompletionError as delivery_err:
+            return tool_error(f"kanban_complete refused: {delivery_err}. No state change.")
         except kb.EmptyCompletionError as empty_err:
             # Same shape as the card gate: nothing was mutated, the audit event
             # already landed; the worker retries with evidence instead of stalling.
@@ -1179,6 +1212,7 @@ def _handle_create(args: dict, **kw) -> str:
             project_source_task_id=project_source_task_id, triage=triage,
             creator_task_id=self_tid,
             idempotency_key=args.get("idempotency_key"),
+            outcome_key=args.get("outcome_key"), activity_class=args.get("activity_class"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
