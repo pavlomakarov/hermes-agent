@@ -6,7 +6,8 @@ a monotonic revision so UI clients can reject stale updates. One ``todo_list`` t
 import json
 from typing import Any, Dict, List, Optional
 
-VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
+VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled", "blocked"}
+_BLOCKER_FIELDS = ("reason", "owner")
 # The list is re-read after every compression (format_for_injection), so unbounded
 # content/count would defeat the compression it rides through. Caps apply equally to
 # model-authored items and caller-replayed API history.
@@ -22,8 +23,8 @@ TODO_INJECTION_HEADER = "[Your active task list was preserved across context com
 # Closes a folded snapshot block (after any skill-reload notice), so stripping a stale block keeps user
 # text merged after it (agent/conversation_compression_todo.py).
 TODO_INJECTION_FOOTER = "[End of preserved task list]"
-_STATUS_MARKERS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]", "cancelled": "[~]"}
-_ACTIVE_STATUSES = {"pending", "in_progress"}
+_STATUS_MARKERS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]", "cancelled": "[~]", "blocked": "[!]"}
+_ACTIVE_STATUSES = {"pending", "in_progress", "blocked"}
 
 
 class TodoStore:
@@ -78,12 +79,16 @@ class TodoStore:
                 cur["content"] = self._cap_content(str(t["content"]).strip())
             if t.get("status") and str(t["status"]).strip().lower() in VALID_STATUSES:
                 cur["status"] = str(t["status"]).strip().lower()
+            for field in _BLOCKER_FIELDS:
+                if field in t:
+                    cur[field] = t[field]
             if "parent" in t:
                 parent = str(t["parent"] or "").strip()
                 if parent:
                     cur["parent"] = parent
                 else:
                     cur.pop("parent", None)
+            existing[item_id] = self._validate(cur)
         # Rebuild preserving original order for existing items (first occurrence wins).
         rebuilt = {item["id"]: existing.get(item["id"], item) for item in self._items}
         self._items = self._normalize_order(list(rebuilt.values()))
@@ -93,6 +98,10 @@ class TodoStore:
 
     def has_items(self) -> bool:
         return bool(self._items)
+
+    @property
+    def revision(self) -> int:
+        return self._revision
 
     def snapshot(self) -> dict[str, Any]:
         """Full state clients can reconcile atomically."""
@@ -130,6 +139,8 @@ class TodoStore:
                 marker = _STATUS_MARKERS.get(item["status"], "[?]")
                 out.append(f"{'  ' * depth}- {marker} {item['id']}. "
                            f"{item['content']} ({item['status']})")
+                if item["status"] == "blocked":
+                    out[-1] += f" — {item['reason']} (owner: {item['owner']})"
                 out.extend(kid_lines)
             return keep
 
@@ -162,6 +173,12 @@ class TodoStore:
         result = {"id": item_id,
                   "content": TodoStore._cap_content(content),
                   "status": status if status in VALID_STATUSES else "pending"}
+        if status == "blocked":
+            for field in _BLOCKER_FIELDS:
+                value = item.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Blocked todo '{item_id}' requires a non-empty {field}.")
+                result[field] = TodoStore._cap_content(value.strip())
         parent = str(item.get("parent") or "").strip()
         if parent and parent != item_id:
             result["parent"] = parent
@@ -225,7 +242,7 @@ def todo_tool(todos: Optional[list[dict[str, Any]]] = None, merge: bool = False,
         except ValueError as e:
             return tool_error(str(e))
     summary = {"total": len(items)}
-    for status in ("pending", "in_progress", "completed", "cancelled"):
+    for status in ("pending", "in_progress", "completed", "cancelled", "blocked"):
         summary[status] = sum(1 for i in items if i["status"] == status)
     return json.dumps({"todos": items, "revision": store.snapshot()["revision"],
                        "summary": summary}, ensure_ascii=False)
@@ -250,8 +267,9 @@ TODO_SCHEMA = {
         "List order is priority. Only ONE item in_progress at a time. "
         "Break large phases into subtasks via parent. "
         "Mark an item completed only after the work is verified done, never "
-        "based on intent. If something fails, cancel it and add a revised "
-        "item. Always returns the full current list."
+        "based on intent. For nontrivial work, include the acceptance check in each item. "
+        "Use blocked only for a real blocker, with its reason and responsible owner. "
+        "Use cancelled only when the item is genuinely out of scope. Always returns the full current list."
     ),
     "parameters": {
         "type": "object",
@@ -271,8 +289,10 @@ TODO_SCHEMA = {
                         },
                         "status": {
                             "type": "string",
-                            "enum": ["pending", "in_progress", "completed", "cancelled"]
+                            "enum": ["pending", "in_progress", "completed", "cancelled", "blocked"]
                         },
+                        "reason": {"type": "string", "description": "Required for blocked: why work cannot proceed."},
+                        "owner": {"type": "string", "description": "Required for blocked: who can resolve it."},
                         "parent": {
                             "type": "string",
                             "description": "Optional id of another item, making this a nested subtask. Omit for top-level."
