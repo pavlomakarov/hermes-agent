@@ -11,7 +11,8 @@ def test_todo_stop_is_scoped_to_pilot_and_current_plan(monkeypatch, profile):
     monkeypatch.setattr("hermes_cli.profiles.current_profile_name", lambda: profile)
     store = TodoStore()
     store.write([{"id": "old", "content": "Previous turn", "status": "pending"}])
-    agent = SimpleNamespace(_todo_store=store, _todo_stop_start_revision=store.revision)
+    store.begin_turn()
+    agent = SimpleNamespace(_todo_store=store)
     assert not turn_stop_gates._has_open_turn_todos(agent)
     store.write([{"id": "new", "content": "Verify with pytest", "status": "in_progress"}])
     assert turn_stop_gates._has_open_turn_todos(agent) == (profile != "coding")
@@ -22,7 +23,8 @@ def test_todo_stop_is_scoped_to_pilot_and_current_plan(monkeypatch, profile):
 def test_blocked_item_requires_owner_and_reason_and_round_trips(monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles.current_profile_name", lambda: "operator")
     store = TodoStore()
-    agent = SimpleNamespace(_todo_store=store, _todo_stop_start_revision=store.revision)
+    store.begin_turn()
+    agent = SimpleNamespace(_todo_store=store)
     store.write([{"id": "a", "content": "Check exit code", "status": "pending"}])
     before = store.snapshot()
     with pytest.raises(ValueError, match="owner"):
@@ -45,7 +47,7 @@ def test_stop_gate_rejects_premature_answer_and_unsafe_budget_fallback(monkeypat
     monkeypatch.setattr(turn_stop_gates, "_late_lsp_verdicts", lambda _: None)
     monkeypatch.setattr("agent.turn_finite_completions.finite_completion_note", lambda *_: None)
     store = TodoStore()
-    agent = SimpleNamespace(_todo_store=store, _todo_stop_start_revision=store.revision,
+    agent = SimpleNamespace(_todo_store=store,
                             _interim_content_was_streamed=lambda _: False)
     store.write([{"id": "a", "content": "Verify with pytest"}])
     messages = [{"role": "user", "content": "Implement and test"}]
@@ -58,3 +60,22 @@ def test_stop_gate_rejects_premature_answer_and_unsafe_budget_fallback(monkeypat
     assert "incomplete" in verdict.pending_verification_response
     assert final["finish_reason"] == "todo_completion_required"
     assert messages[-1]["_todo_stop_synthetic"]
+
+
+def test_hydrated_siblings_do_not_activate_on_unrelated_merge(monkeypatch):
+    monkeypatch.setattr("hermes_cli.profiles.current_profile_name", lambda: "pbot")
+    store = TodoStore()
+    store.restore([
+        {"id": "a", "content": "An old action", "status": "pending"},
+        {"id": "b", "content": "Other old work", "status": "pending"},
+    ], revision=7)
+    agent = SimpleNamespace(_todo_store=store)
+    assert not turn_stop_gates._has_open_turn_todos(agent)
+    store.write([{"id": "a", "status": "completed"}], merge=True)
+    assert not turn_stop_gates._has_open_turn_todos(agent)
+    rev = store.snapshot()["revision"]
+    store.write([{"id": "b", "status": "pending"}], merge=True)
+    assert store.snapshot()["revision"] == rev  # explicit no-op still adopts the todo
+    assert turn_stop_gates._has_open_turn_todos(agent)
+    store.begin_turn()
+    assert not turn_stop_gates._has_open_turn_todos(agent)

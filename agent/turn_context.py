@@ -1429,7 +1429,8 @@ def build_turn_context(
         persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
     )
     _hydrate_from_history(agent, conversation_history)
-    agent._todo_stop_start_revision = agent._todo_store.revision
+    # Hydration replays paired tool results from prior history, before the new user row.
+    agent._todo_store.begin_turn()
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
     # Append the user message now that close persistence is safe.

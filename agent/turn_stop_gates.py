@@ -1,9 +1,9 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, five gates may instead append the answer as an
+When the model stops with a text answer, gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), a finite turn's still-owed background
-completions (a durable row, ``agent.turn_finite_completions``), verify-on-stop (#65919),
+completions (a durable row, ``agent.turn_finite_completions``), the pilot todo contract, verify-on-stop (#65919),
 the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
@@ -175,9 +175,10 @@ def _append_interim_answer(agent, final_msg, messages, conversation_history, flu
 
 
 def _has_open_turn_todos(agent) -> bool:
-    baseline = getattr(agent, "_todo_stop_start_revision", None)
+    from tools.todo_tool import TodoStore
+
     store = getattr(agent, "_todo_store", None)
-    if type(baseline) is not int or store is None or store.revision == baseline:
+    if not isinstance(store, TodoStore):
         return False
     if getattr(agent, "_interrupt_requested", False):
         return False
@@ -185,7 +186,7 @@ def _has_open_turn_todos(agent) -> bool:
 
     if current_profile_name() not in {"default", "operator", "pbot"}:
         return False
-    for item in store.read():
+    for item in store.current_turn_items():
         if item["status"] in {"completed", "cancelled"}:
             continue
         if item["status"] == "blocked" and all(
@@ -201,7 +202,7 @@ def apply_stop_gates(
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any, effective_task_id: Optional[str] = None,
 ) -> StopGateVerdict:
-    """Run late-LSP → finite-turn background completions → verify-on-stop → pre_verify hook →
+    """Run late-LSP → finite-turn background completions → pilot todo → verify-on-stop → pre_verify hook →
     kanban stop guard, in that order. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them

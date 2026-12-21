@@ -34,6 +34,14 @@ class TodoStore:
     def __init__(self):
         self._items: list[dict[str, str]] = []
         self._revision = 0
+        self._turn_item_ids: set[str] = set()
+
+    def begin_turn(self) -> None:
+        """History and previous turns are not current-turn work."""
+        self._turn_item_ids.clear()
+
+    def current_turn_items(self) -> list[dict[str, str]]:
+        return [item.copy() for item in self._items if item["id"] in self._turn_item_ids]
 
     def _fresh_items(self, todos: list[dict[str, Any]]) -> list[dict[str, str]]:
         """Validate, dedupe and order a whole new list (replace / restore)."""
@@ -52,6 +60,16 @@ class TodoStore:
             self._items = before  # rejected write must not leave a partial list behind
             raise
         self._settle()
+        ids = {item["id"] for item in self._items}
+        if merge:
+            # Count explicit writes, including valid no-ops, not incidental changes to siblings.
+            self._turn_item_ids.intersection_update(ids)
+            self._turn_item_ids.update(
+                str(item.get("id", "")).strip() for item in todos if isinstance(item, dict)
+                and str(item.get("id", "")).strip() in ids
+            )
+        else:
+            self._turn_item_ids = ids
         if self._items != before:
             self._revision += 1
         return self.read()
@@ -99,10 +117,6 @@ class TodoStore:
     def has_items(self) -> bool:
         return bool(self._items)
 
-    @property
-    def revision(self) -> int:
-        return self._revision
-
     def snapshot(self) -> dict[str, Any]:
         """Full state clients can reconcile atomically."""
         return {"todos": self.read(), "revision": self._revision}
@@ -111,6 +125,7 @@ class TodoStore:
         """Restore a trusted snapshot without manufacturing a new revision."""
         self._items = self._fresh_items(todos)
         self._settle()
+        self.begin_turn()
         try:
             self._revision = max(0, int(revision or 0))
         except (TypeError, ValueError):
