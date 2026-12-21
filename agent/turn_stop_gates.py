@@ -1,9 +1,9 @@
 """Text-response stop gates for the conversation turn loop.
 
-When the model stops with a text answer, five gates may instead append the answer as an
+When the model stops with a text answer, gates may instead append the answer as an
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), a finite turn's still-owed background
-completions (a durable row, ``agent.turn_finite_completions``), verify-on-stop (#65919),
+completions (a durable row, ``agent.turn_finite_completions``), the pilot todo contract, verify-on-stop (#65919),
 the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
@@ -64,7 +64,7 @@ def _finish_judge_limit() -> int:
     return 0
 
 
-_SYNTHETIC_USER_FLAGS = ("_pre_verify_synthetic", "_verification_stop_synthetic", "_kanban_stop_synthetic")
+_SYNTHETIC_USER_FLAGS = ("_pre_verify_synthetic", "_verification_stop_synthetic", "_kanban_stop_synthetic", "_todo_stop_synthetic")
 
 
 def _turn_context(messages) -> tuple[str, list[str]]:
@@ -174,12 +174,35 @@ def _append_interim_answer(agent, final_msg, messages, conversation_history, flu
         logger.debug(flush_fail_msg, exc_info=True)
 
 
+def _has_open_turn_todos(agent) -> bool:
+    from tools.todo_tool import TodoStore
+
+    store = getattr(agent, "_todo_store", None)
+    if not isinstance(store, TodoStore):
+        return False
+    if getattr(agent, "_interrupt_requested", False):
+        return False
+    from hermes_cli.profiles import current_profile_name
+
+    if current_profile_name() not in {"default", "operator", "pbot"}:
+        return False
+    for item in store.current_turn_items():
+        if item["status"] in {"completed", "cancelled"}:
+            continue
+        if item["status"] == "blocked" and all(
+            isinstance(item.get(key), str) and item[key].strip() for key in ("reason", "owner")
+        ):
+            continue
+        return True
+    return False
+
+
 def apply_stop_gates(
     agent: Any, final_msg: dict[str, Any], *, final_response: Any, messages: list[dict[str, Any]],
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any, effective_task_id: Optional[str] = None,
 ) -> StopGateVerdict:
-    """Run late-LSP → finite-turn background completions → verify-on-stop → pre_verify hook →
+    """Run late-LSP → finite-turn background completions → pilot todo → verify-on-stop → pre_verify hook →
     kanban stop guard, in that order. Nudges
     are user-role rows appended only after the assistant answer row, so role alternation
     holds. Hook lookups are imported lazily from their origin modules (tests patch them
@@ -234,6 +257,21 @@ def apply_stop_gates(
             pending_verification_response=final_response,
             pending_verification_response_previewed=agent._interim_content_was_streamed(final_response or ""),
         )
+
+    if _has_open_turn_todos(agent):
+        final_msg["finish_reason"] = "todo_completion_required"
+        final_msg["_todo_stop_synthetic"] = True
+        append_message(messages, final_msg)
+        verdict = _continue(
+            "[System note: there are unfinished items in this turn's todo list. Do the remaining "
+            "authorized work and verify it, or record a real blocker with its reason and owner. "
+            "Do not bypass permissions or claim that open work is finished.]",
+            "_todo_stop_synthetic",
+        )
+        # A hard budget may end the loop; do not publish the rejected answer as a fallback.
+        verdict.pending_verification_response = "Work is incomplete: the current todo list still has open items."
+        verdict.pending_verification_response_previewed = False
+        return verdict
 
     _verify_nudge = _verify_on_stop_nudge(agent)
     if _verify_nudge:
