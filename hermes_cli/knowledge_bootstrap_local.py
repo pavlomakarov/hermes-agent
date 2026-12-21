@@ -1,5 +1,5 @@
 """Unprivileged pre-publication client for the separated Knowledge broker."""
-import hashlib,json,os,pathlib,re,secrets,stat,urllib.request
+import hashlib,json,os,pathlib,re,secrets,urllib.request
 POLICY=pathlib.Path('/etc/hermes/knowledge-bootstrap-local.json')
 
 def policy():
@@ -15,6 +15,24 @@ def policy():
 def deny_alternate_ingress():
  if policy() is not None:
   raise ValueError('Knowledge bootstrap requires profile create/clone; import or distribution install is not supported while this policy is enabled')
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self, req, fp, code, msg, headers, newurl):
+  return None
+
+def _open_provision(req):
+ # The nonce is identity-scoped; never send it through environment proxies or redirects.
+ opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_NoRedirect())
+ return opener.open(req,timeout=180)
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self, req, fp, code, msg, headers, newurl):
+  return None
+
+def _open_provision(req):
+ # The nonce is identity-scoped; never send it through environment proxies or redirects.
+ opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_NoRedirect())
+ return opener.open(req,timeout=180)
 
 def prepare(name,stage):
  p=policy()
@@ -32,7 +50,7 @@ def prepare(name,stage):
  try:
   payload=json.dumps({'profile':name,'stage':stage.name,'nonce':nonce}).encode()
   req=urllib.request.Request(p['broker']+'/provision',data=payload,headers={'Content-Type':'application/json'})
-  with urllib.request.urlopen(req,timeout=180) as response:r=json.load(response)
+  with _open_provision(req) as response:r=json.load(response)
   expected=p['broker']+'/mcp/'+name
   if r.get('profile')!=name or r.get('ready') is not True or r.get('endpoint')!=expected:raise ValueError('Knowledge provisioning readiness failed')
   cap=r.get('capability','')

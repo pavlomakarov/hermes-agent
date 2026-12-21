@@ -414,3 +414,200 @@ def test_knowledge_bootstrap_refusal_rolls_back_before_notification(launch, monk
     assert calls and calls[0][0] == "refused"
     assert not any(call[0] in {"register", "notify", "memory"} for call in calls)
     assert not list((launch / "profiles").glob(".refused*"))
+
+
+class _Response:
+    def __init__(self, payload):
+        import io, json
+        self.stream = io.BytesIO(json.dumps(payload).encode())
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self, *args): return self.stream.read(*args)
+
+
+def _bootstrap_fixture(tmp_path, monkeypatch):
+    import hashlib, json, os
+    from hermes_cli import knowledge_bootstrap_local as hook
+    skill = tmp_path / "knowledge-write.md"
+    skill.write_text("synthetic fixture skill\n")
+    config = tmp_path / "knowledge-policy.json"
+    config.write_text(json.dumps({"enabled": True, "version": 1,
+        "broker": "http://hermes-knowledge-bootstrap:8770", "skill_file": str(skill),
+        "skill_sha256": hashlib.sha256(skill.read_bytes()).hexdigest()}))
+    config.chmod(0o600)
+    monkeypatch.setattr(hook, "POLICY", config)
+    return hook
+
+
+def test_prepare_success_uses_ephemeral_capability_and_cleans_request(tmp_path, monkeypatch):
+    import json
+    from hermes_cli import knowledge_bootstrap_local as hook
+    hook = _bootstrap_fixture(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"; stage.mkdir()
+    (stage / "config.yaml").write_text("skills:\n  disabled: [knowledge-write, other]\n")
+    (stage / ".env").write_text("EXISTING=fixture-secret\n")
+    calls = []
+    cap = "A" * 43
+    def request(req):
+        calls.append(req)
+        body = json.loads(req.data)
+        assert body["profile"] == "fresh"
+        assert body["stage"] == "stage"
+        assert len(body["nonce"]) == 64
+        assert (stage / ".knowledge-provision-request.json").exists()
+        return _Response({"profile":"fresh", "ready":True,
+            "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":cap})
+    monkeypatch.setattr(hook, "_open_provision", request)
+    hook.prepare("fresh", stage)
+    assert len(calls) == 1 and calls[0].full_url.endswith("/provision")
+    assert not (stage / ".knowledge-provision-request.json").exists()
+    env = (stage / ".env").read_text()
+    assert "EXISTING=fixture-secret" in env and "HK_KNOWLEDGE_CAP=" + cap in env
+    cfg = (stage / "config.yaml").read_text()
+    assert "${env:HK_KNOWLEDGE_CAP}" in cfg and cap not in cfg
+    assert (stage / "skills/knowledge-write/SKILL.md").read_text() == "synthetic fixture skill\n"
+    assert (stage / ".knowledge-bootstrap.json").is_file()
+    assert (stage / ".env").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("reply", [
+    {"profile":"wrong", "ready":True, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":False, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":True, "endpoint":"http://attacker/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":True, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"bad"},
+])
+def test_prepare_rejects_bad_broker_response_and_cleans_request(tmp_path, monkeypatch, reply):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    hook = _bootstrap_fixture(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"; stage.mkdir()
+    (stage / "config.yaml").write_text("{}\n"); (stage / ".env").write_text("")
+    monkeypatch.setattr(hook, "_open_provision", lambda req: _Response(reply))
+    with pytest.raises(ValueError, match="before publication"):
+        hook.prepare("fresh", stage)
+    assert not (stage / ".knowledge-provision-request.json").exists()
+    assert not (stage / "skills/knowledge-write/SKILL.md").exists()
+    assert "HK_KNOWLEDGE_CAP" not in (stage / ".env").read_text()
+
+
+def test_prepare_disabled_policy_is_noop(tmp_path, monkeypatch):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    policy = tmp_path / "missing-policy.json"
+    monkeypatch.setattr(hook, "POLICY", policy)
+    stage = tmp_path / "stage"; stage.mkdir()
+    hook.prepare("fresh", stage)
+    assert list(stage.iterdir()) == []
+
+
+class _Response:
+    def __init__(self, payload):
+        import io, json
+        self.stream = io.BytesIO(json.dumps(payload).encode())
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self, *args): return self.stream.read(*args)
+
+
+def _bootstrap_fixture(tmp_path, monkeypatch):
+    import hashlib, json, os
+    from hermes_cli import knowledge_bootstrap_local as hook
+    skill = tmp_path / "knowledge-write.md"
+    skill.write_text("synthetic fixture skill\n")
+    config = tmp_path / "knowledge-policy.json"
+    config.write_text(json.dumps({"enabled": True, "version": 1,
+        "broker": "http://hermes-knowledge-bootstrap:8770", "skill_file": str(skill),
+        "skill_sha256": hashlib.sha256(skill.read_bytes()).hexdigest()}))
+    config.chmod(0o600)
+    monkeypatch.setattr(hook, "policy", lambda: json.loads(config.read_text()))
+    return hook
+
+
+def test_prepare_success_uses_ephemeral_capability_and_cleans_request(tmp_path, monkeypatch):
+    import json
+    from hermes_cli import knowledge_bootstrap_local as hook
+    hook = _bootstrap_fixture(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"; stage.mkdir()
+    (stage / "config.yaml").write_text("skills:\n  disabled: [knowledge-write, other]\n")
+    (stage / ".env").write_text("EXISTING=fixture-secret\n")
+    calls = []
+    cap = "A" * 43
+    def request(req):
+        calls.append(req)
+        body = json.loads(req.data)
+        assert body["profile"] == "fresh"
+        assert body["stage"] == "stage"
+        assert len(body["nonce"]) == 64
+        assert (stage / ".knowledge-provision-request.json").exists()
+        return _Response({"profile":"fresh", "ready":True,
+            "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":cap})
+    monkeypatch.setattr(hook, "_open_provision", request)
+    hook.prepare("fresh", stage)
+    assert len(calls) == 1 and calls[0].full_url.endswith("/provision")
+    assert not (stage / ".knowledge-provision-request.json").exists()
+    env = (stage / ".env").read_text()
+    assert "EXISTING=fixture-secret" in env and "HK_KNOWLEDGE_CAP=" + cap in env
+    cfg = (stage / "config.yaml").read_text()
+    assert "${env:HK_KNOWLEDGE_CAP}" in cfg and cap not in cfg
+    assert (stage / "skills/knowledge-write/SKILL.md").read_text() == "synthetic fixture skill\n"
+    assert (stage / ".knowledge-bootstrap.json").is_file()
+    assert (stage / ".env").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("reply", [
+    {"profile":"wrong", "ready":True, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":False, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":True, "endpoint":"http://attacker/mcp/fresh", "capability":"A"*43},
+    {"profile":"fresh", "ready":True, "endpoint":"http://hermes-knowledge-bootstrap:8770/mcp/fresh", "capability":"bad"},
+])
+def test_prepare_rejects_bad_broker_response_and_cleans_request(tmp_path, monkeypatch, reply):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    hook = _bootstrap_fixture(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"; stage.mkdir()
+    (stage / "config.yaml").write_text("{}\n"); (stage / ".env").write_text("")
+    monkeypatch.setattr(hook, "_open_provision", lambda req: _Response(reply))
+    with pytest.raises(ValueError, match="before publication"):
+        hook.prepare("fresh", stage)
+    assert not (stage / ".knowledge-provision-request.json").exists()
+    assert not (stage / "skills/knowledge-write/SKILL.md").exists()
+    assert "HK_KNOWLEDGE_CAP" not in (stage / ".env").read_text()
+
+
+def test_prepare_disabled_policy_is_noop(tmp_path, monkeypatch):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    policy = tmp_path / "missing-policy.json"
+    monkeypatch.setattr(hook, "POLICY", policy)
+    stage = tmp_path / "stage"; stage.mkdir()
+    hook.prepare("fresh", stage)
+    assert list(stage.iterdir()) == []
+
+
+def test_alternate_ingress_guards_only_refuse_with_enabled_policy(launch, monkeypatch):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    from hermes_cli import profile_distribution
+    monkeypatch.setattr(hook, "policy", lambda: None)
+    hook.deny_alternate_ingress()
+    monkeypatch.setattr(hook, "policy", lambda: {"enabled": True})
+    with pytest.raises(ValueError, match="not supported while this policy is enabled"):
+        profiles.import_profile("missing-fixture-archive.tgz", "imported")
+    with pytest.raises(ValueError, match="not supported while this policy is enabled"):
+        profile_distribution.install_distribution("unused-fixture-source")
+
+
+def test_provision_transport_disables_proxy_and_redirect_handlers(monkeypatch):
+    from hermes_cli import knowledge_bootstrap_local as hook
+    seen = {}
+    class Opener:
+        def open(self, req, timeout):
+            seen["request"] = req
+            seen["timeout"] = timeout
+            return object()
+    def build_opener(*handlers):
+        seen["handlers"] = handlers
+        return Opener()
+    monkeypatch.setattr(hook.urllib.request, "build_opener", build_opener)
+    request = hook.urllib.request.Request("http://hermes-knowledge-bootstrap:8770/provision", data=b"fixture")
+    assert hook._open_provision(request) is not None
+    assert seen["timeout"] == 180
+    proxy = next(h for h in seen["handlers"] if isinstance(h, hook.urllib.request.ProxyHandler))
+    assert proxy.proxies == {}
+    redirect = next(h for h in seen["handlers"] if isinstance(h, hook.urllib.request.HTTPRedirectHandler))
+    assert redirect.redirect_request(None, None, 302, "Found", {}, "http://elsewhere/") is None
