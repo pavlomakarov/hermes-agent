@@ -1520,6 +1520,203 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
+def _stale_quota_after_changes(conn, task_id, stored_error):
+    task = conn.execute("SELECT assignee, consecutive_failures FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not task or not task['assignee'] or task['consecutive_failures'] != 0:
+        return False
+    runs = conn.execute("SELECT id, profile, outcome, status, error, started_at, ended_at FROM task_runs "
+                        "WHERE task_id=? ORDER BY id DESC LIMIT 3", (task_id,)).fetchall()
+    if len(runs) != 3:
+        return False
+    changes, review, quota = runs
+    if ((changes['outcome'], review['outcome'], quota['outcome']) != ('changes_requested', 'review_requested', 'rate_limited')
+            or (changes['status'], review['status'], quota['status']) != ('ready', 'review', 'rate_limited')
+            or changes['error'] or review['error'] or not isinstance(quota['error'], str)
+            or stored_error != quota['error'][:500] or not _RESPAWN_BLOCKER_RE.search(quota['error'])
+            or quota['profile'] != task['assignee'] or review['profile'] != task['assignee']):
+        return False
+    qe, rs, re_, cs, ce = map(_kb._to_epoch, (quota['ended_at'], review['started_at'], review['ended_at'],
+                                            changes['started_at'], changes['ended_at']))
+    if None in (qe, rs, re_, cs, ce) or not qe < rs <= re_ < cs <= ce:
+        return False
+    rows = conn.execute("SELECT run_id,kind,payload FROM task_events WHERE task_id=? "
+                        "AND ((run_id=? AND kind='review_requested') OR "
+                        "(run_id=? AND kind IN ('claimed','changes_requested'))) ORDER BY id",
+                        (task_id, review['id'], changes['id'])).fetchall()
+    if [(r['run_id'], r['kind']) for r in rows] != [(review['id'],'review_requested'),
+                                                   (changes['id'],'claimed'), (changes['id'],'changes_requested')]:
+        return False
+    handoff, claimed, returned = (_kb._json_dict(r['payload']) for r in rows)
+    return (handoff.get('implementer') == returned.get('implementer') == task['assignee']
+            and bool(changes['profile']) and returned.get('reviewer') == changes['profile']
+            and handoff.get('reviewer') in (None, changes['profile'])
+            and claimed.get('source_status') == 'review' and returned.get('status') == 'ready')
+
+
+def check_respawn_guard(
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
+) -> Optional[str]:
+    """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
+
+    Called per ready/review row before any claim attempt. Priority order:
+    ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
+    refused — no restart-safe scope — within the cooldown; never counted),
+    ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
+    checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
+    ``last_failure_error`` that would otherwise park the task forever — that
+    path never increments ``consecutive_failures``), ``"blocker_auth"``
+    (quota/auth pattern; the breaker still trips eventually), then for the
+    ready lane only ``"recent_success"`` (completed run within the window, unless
+    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
+    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
+    handoff event followed the comment: the named profile must work on that
+    PR). The review lane skips the last two: they are the *inputs* to a review
+    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
+    passes own those.
+    """
+    row = conn.execute(
+        "SELECT status, last_failure_error FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    now = int(time.time())
+
+    # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
+    #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
+    #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
+    #    condition is not the card's, so it retries forever, spaced, and never
+    #    reaches the breaker.
+    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    latest_run = conn.execute(
+        "SELECT id, outcome, started_at, ended_at, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if latest_run is not None and latest_run["outcome"] == "spawn_failed":
+        if rl_cooldown > 0 and _kb._json_dict(latest_run["metadata"]).get("infrastructure"):
+            ended_at = _kb._to_epoch(latest_run["ended_at"])
+            if ended_at is not None and (now - ended_at) < rl_cooldown:
+                return "infrastructure_cooldown"
+    if latest_run is not None and latest_run["outcome"] == "rate_limited":
+        if rl_cooldown <= 0:
+            # Cooldown disabled — respawn immediately, skipping blocker_auth so
+            # the stamped rate-limit text doesn't re-trap the task.
+            return None
+        ended_at = _kb._to_epoch(latest_run["ended_at"])
+        if ended_at is not None and (now - ended_at) < rl_cooldown:
+            return "rate_limit_cooldown"
+        # Cooldown elapsed — return early so blocker_auth doesn't catch the
+        # stamped rate-limit text; this path intentionally retries forever
+        # (spaced by the cooldown) until quota returns or a real run supersedes it.
+        return None
+
+    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
+    # crash is different: its persisted error includes the worker's last
+    # captured output, which is context rather than a diagnosis and may contain
+    # benign commands such as ``claude auth status`` (#117097).
+    err = _kb._lossy_text(row["last_failure_error"])
+    latest_outcome = latest_run["outcome"] if latest_run is not None else None
+    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+        # A later, genuine review handoff can retain the task-level marker
+        # from the prior rate-limited run. Do not carry that exact historical
+        # marker into the review lane; unrelated or newer failures still hold.
+        stale_quota = False
+        if lane == "review" and row["status"] == "review" and latest_outcome == "review_requested":
+            prior = conn.execute(
+                "SELECT outcome, error, ended_at FROM task_runs "
+                "WHERE task_id = ? AND ended_at IS NOT NULL AND id != ? "
+                "ORDER BY ended_at DESC, id DESC LIMIT 1",
+                (task_id, latest_run["id"]),
+            ).fetchone()
+            if prior is not None and prior["outcome"] == "rate_limited" and isinstance(prior["error"], str):
+                previous_end = _kb._to_epoch(prior["ended_at"])
+                review_start = _kb._to_epoch(latest_run["started_at"])
+                review_end = _kb._to_epoch(latest_run["ended_at"])
+                if (None not in (previous_end, review_start, review_end)
+                        and previous_end < review_start <= review_end
+                        and row["last_failure_error"] == prior["error"][:500]):
+                    stale_quota = conn.execute(
+                        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND run_id = ? "
+                        "AND kind = 'review_requested'", (task_id, latest_run["id"]),
+                    ).fetchone()[0] == 1
+        if (not stale_quota and lane == "ready" and row["status"] == "ready"
+                and latest_outcome == "changes_requested"):
+            stale_quota = _stale_quota_after_changes(conn, task_id, row["last_failure_error"])
+        if not stale_quota:
+            return "blocker_auth"
+
+    # Review-lane spawns stop here: a recent completed run and a fresh PR URL
+    # are the canonical *inputs* to a review handoff, not duplicate-work signals.
+    if lane == "review":
+        return None
+
+    # 3. Completed run within guard window. Exception: an explicit re-queue
+    #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
+    #    a deliberate "run it again" — otherwise a manual done→ready would sit
+    #    silently held until the window elapses.
+    success = max((t for t, _ in _rows_since(
+        conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
+    if success is not None and not any(_rows_since(
+            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
+        return "recent_success"
+
+    # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
+    #    reviewer changes_requested, review reopen) names the profile that must
+    #    now work on THAT PR — a closer or the implementer finishing it, not a
+    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
+    #    so the worker that opened the PR is still not re-spawned against it.
+    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
+                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+    if pr_times:
+        # Strictly after: a same-second tie stays guarded (fail closed).
+        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+                conn, "task_events", task_id, max(pr_times),
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+            return None
+        return "active_pr"
+
+    return None
+
+
+_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
+
+
+def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
+                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
+    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
+    SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
+    outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
+    dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
+    col = _GUARD_TIME_COLS[table]
+    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
+    for row in conn.execute(sql, (task_id, since)):
+        t = _kb._to_epoch(row[0])
+        t = unreadable if t is None else t
+        if t is not None and (t > since if strict else t >= since):
+            yield t, row
+
+
+def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
+    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
+    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
+    --reclaim``), an unassign, or the dispatcher's own
+    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
+    the very implementer that opened the PR. Events without ``from`` (written
+    before it was recorded) are not trusted as handoffs — fail closed."""
+    if kind != "assigned":
+        return True
+    data = _kb._json_or(payload, {})
+    if not isinstance(data, dict) or data.get("source") == "kanban.default_assignee":
+        return False
+    to = data.get("assignee")
+    return bool(to) and "from" in data and data["from"] != to
+
+
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
     """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
 

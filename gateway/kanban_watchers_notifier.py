@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import re
+import time
 from functools import partial
 from pathlib import Path
 import weakref
@@ -507,6 +509,10 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
 # --- Delivery of one claimed batch (one subscription, N events) ---
 
 
+class _DiscordDeliveryUnknown(RuntimeError):
+    """A provider may already have accepted the ping; do not blindly resend."""
+
+
 class _KanbanNotification:
     """Deliver one subscription's claimed events, then settle the cursor.
 
@@ -703,7 +709,44 @@ class _KanbanNotification:
         _send_res = None
         async def send_ping():
             nonlocal _send_res
-            _send_res = await adapter.send(sub["chat_id"], msg, metadata=metadata)
+            if self.platform_str != 'discord':
+                _send_res = await adapter.send(sub['chat_id'], msg, metadata=metadata)
+                return
+            author_for_nonce = getattr(adapter,'kanban_nonce_author',None)
+            author = author_for_nonce() if callable(author_for_nonce) else None
+            if not isinstance(author,str) or not author.isdecimal():
+                raise RuntimeError('Discord notification cannot bind the sending bot')
+            target = str(metadata.get('thread_id') or sub['chat_id'])
+            tick = time.monotonic()
+            def op(name, **values):
+                return _to_thread_process_service(partial(
+                    self.runner._kanban_sub_op,self.board_slug,name,sub,
+                    kanban_home=self.kanban_home,event_id=ev.id,**values))
+            prepared = await op('prepare_discord_ping',target=target,author=author,
+                                body_sha256=hashlib.sha256(msg.encode()).hexdigest())
+            if prepared is None:
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: retry window expired or delivery binding changed')
+            nonce, remaining, message_id = prepared
+            if message_id is not None:
+                return  # Provider accepted a prior send; the local cursor may still need settling.
+            deadline = tick + remaining - time.monotonic()
+            if deadline <= 0:
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: retry budget exhausted')
+            send_metadata = dict(metadata, _kanban_discord_nonce=nonce, _kanban_discord_author=author)
+            try:
+                async with asyncio.timeout(deadline):
+                    _send_res = await adapter.send(sub['chat_id'],msg,metadata=send_metadata)
+            except Exception as exc:
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: adapter call did not return a receipt') from exc
+            if getattr(_send_res,'success',None) is not True:
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: adapter send() reported failure')
+            message_id = getattr(_send_res,'message_id',None)
+            if not isinstance(message_id,str) or not message_id.isdecimal():
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: no usable provider receipt')
+            try:
+                await op('confirm_discord_ping',nonce=nonce,message_id=message_id)
+            except Exception as exc:
+                raise _DiscordDeliveryUnknown('Discord delivery unknown: could not store provider receipt') from exc
         if not await present_notification(send_ping, platform=self.platform_str, diagnostic=diagnostic_event(ev)):
             return False
         # SendResult(success=False) without an exception is a FAILED delivery
@@ -757,6 +800,12 @@ class _KanbanNotification:
                     event_id=ev.id,
                 ))
                 self.clear_failures()
+            except _DiscordDeliveryUnknown as exc:
+                # Leave the event unsettled and the subscription intact. The durable
+                # nonce window, not the failure counter, governs future sends.
+                logger.warning('kanban notifier: Discord ping %s/%s unsettled: %s', self.task_id,ev.id,exc)
+                await self.rewind()
+                return False
             except Exception as exc:
                 await self.delivery_failed(
                     "kanban notifier: send failed for %s on %s (attempt %d/%d): %s", (self.task_id, self.platform_str),
@@ -830,6 +879,12 @@ class _KanbanNotification:
 
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
+            from gateway.kanban_watchers_common import _kanban_lifecycle_draining
+            if _kanban_lifecycle_draining(self.runner):
+                # Passive pings above keep their own checkpoints; the agent wake
+                # remains pending and must not settle the subscription cursor.
+                await self.rewind()
+                return
             try:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()

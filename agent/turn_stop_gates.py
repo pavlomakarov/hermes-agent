@@ -51,16 +51,56 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
     return None
 
 
-def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
+def _finish_judge_limit() -> int:
+    """``agent.finish_judge``: when enabled, ``pre_verify`` also fires on turns without file edits
+    (PAV-157 finish-judge) and may continue up to ``max_nudges`` times per turn. 0 = off."""
+    try:
+        from agent.verify_hooks import _agent_cfg
+        cfg = _agent_cfg(None).get("finish_judge")
+        if isinstance(cfg, dict) and cfg.get("enabled") is True:
+            return max(0, int(cfg.get("max_nudges", 5)))
+    except Exception:
+        logger.debug("finish_judge config read failed", exc_info=True)
+    return 0
+
+
+_SYNTHETIC_USER_FLAGS = ("_pre_verify_synthetic", "_verification_stop_synthetic", "_kanban_stop_synthetic")
+
+
+def _turn_context(messages) -> tuple[str, list[str]]:
+    """Last real user message text and the tool names called after it (bounded)."""
+    tools: list[str] = []
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            for call in msg.get("tool_calls") or []:
+                fn = (call or {}).get("function") or {}
+                if fn.get("name"):
+                    tools.append(str(fn["name"]))
+        elif role == "user" and not any(msg.get(f) for f in _SYNTHETIC_USER_FLAGS):
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            return str(content or ""), list(reversed(tools))[-40:]
+    return "", list(reversed(tools))[-40:]
+
+
+def _pre_verify_nudge(agent, final_response, attempt: int, messages=None) -> Optional[str]:
     """After code edits a registered ``pre_verify`` hook may keep the agent going one
-    more turn; no default continuation cost."""
+    more turn; no default continuation cost. With ``agent.finish_judge.enabled`` the hook
+    also runs on turns without edits (trigger="finish")."""
     _edited = sorted(getattr(agent, "_turn_file_mutation_paths", set()) or [])
     try:
         from agent.verify_hooks import max_verify_nudges
         from hermes_cli.lifecycle import has_hook
         from hermes_cli.plugins import get_pre_verify_continue_message
 
-        if _edited and has_hook("pre_verify") and attempt < max_verify_nudges():
+        _judge = _finish_judge_limit()
+        _limit = max(max_verify_nudges(), _judge) if _judge else max_verify_nudges()
+        if (_edited or _judge) and has_hook("pre_verify") and attempt < _limit:
+            _user_message, _turn_tools = _turn_context(messages)
             # Posture is fixed for the session — resolve once + cache.
             coding = getattr(agent, "_resolved_is_coding", None)
             if coding is None:
@@ -72,6 +112,8 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
                 platform=getattr(agent, "platform", "") or "",
                 model=getattr(agent, "model", "") or "", coding=coding, attempt=attempt,
                 final_response=final_response, changed_paths=_edited,
+                trigger="edit" if _edited else "finish", user_message=_user_message,
+                turn_tools=_turn_tools,
             )
     except Exception:
         logger.debug("pre_verify hook check failed", exc_info=True)
@@ -206,7 +248,7 @@ def apply_stop_gates(
         return verdict
 
     _attempt = getattr(agent, "_pre_verify_nudges", 0)
-    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt)
+    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt, messages)
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"

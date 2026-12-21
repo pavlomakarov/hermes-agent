@@ -210,8 +210,8 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
-    "request-review", "request-changes", "reopen-review",
-    "gc",
+    "request-review", "request-changes", "reopen-review", "reopen",
+    "gc", "notification-scope",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -366,6 +366,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             created_by=args.created_by or _profile_author(),
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
+            outcome_key=getattr(args, "outcome_key", None), activity_class=getattr(args, "activity_class", None),
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
@@ -927,6 +928,9 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
                                  f"--force to close its run and complete anyway.")
                 return False
+            except kb.DeliveryCompletionError as delivery_err:
+                fail_msg[tid] = str(delivery_err)
+                return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
                                  f"describing what was done (an empty completion is not evidence).")
@@ -1094,6 +1098,30 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
 
         return _bulk_apply(ids, op, lambda tid: f"Reopened {tid}{suffix}",
                            lambda tid: f"cannot reopen {tid} (not in review?)")
+
+
+def _cmd_reopen(args: argparse.Namespace) -> int:
+    from agent.delegation_context import explicit_board_intent_is_pinned
+
+    if explicit_board_intent_is_pinned():
+        return _err("kanban: reopen requires a standalone local Kanban CLI context")
+    reason = str(kb.redact_review_value(args.reason)).strip()
+    if not reason:
+        return _err("kanban: reopen requires a non-empty audit reason")
+    with kbc.connect_closing() as conn:
+        status, error = kb.reopen_done_task(
+            conn, args.task_id, actor=_profile_author(),
+            reason=reason, dry_run=args.dry_run, triage=args.triage,
+        )
+    if args.json:
+        _print_json({"task_id": args.task_id, "reopened": bool(status and not args.dry_run),
+                     "dry_run": args.dry_run, "status": status, "error": error})
+    elif error:
+        return _err(error)
+    else:
+        verb = "Would reopen" if args.dry_run else "Reopened"
+        print(f"{verb} {args.task_id}: {status}")
+    return 1 if error else 0
 
 
 def _cmd_promote(args: argparse.Namespace) -> int:
@@ -1358,7 +1386,7 @@ _HANDLERS = {
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
-    "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
+    "reopen-review": _cmd_reopen_review, "reopen": _cmd_reopen, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

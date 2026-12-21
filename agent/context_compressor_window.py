@@ -233,22 +233,31 @@ class CompactionWindowMixin:
         from agent.context_compressor import _DB_PERSISTED_MARKER
         from tools.results import archive_list_for_summary, pruned_archive_refs
 
-        named = pruned_archive_refs(
-            row for idx, msg in enumerate(messages)
-            if (row := msg if idx not in scan.summary_indices
-                or not (msg.get(_DB_PERSISTED_MARKER) or isinstance(msg.get("_row_id"), int))
-                else self._strip_context_summary_handoff_message(msg)) is not None
-        )
-        # What the committed transcript really keeps: assembly drops standalone handoffs from the head and tail.
-        compressor = cast("ContextCompressor", self)
-        kept_head = compressor._assemble_head(messages, start)
-        kept_tail = compressor._assemble_tail(messages, end, scan.tail_start, scan.summary_indices)
-        _, merge_into_tail, force_user_leading, first_tail_visible_idx = compressor._summary_placement(
-            kept_head, kept_tail, start,
-        )
-        tail_offset = summary_tail_offset(kept_head, merge_into_tail, force_user_leading, first_tail_visible_idx)
-        kept = [*kept_head, {"content": summary}, *kept_tail[tail_offset:]]
-        return compressor._assemble_compressed(messages, start, end, scan, summary + archive_list_for_summary(named, kept))
+        # Harvest refs from newly compacted rows. A prior handoff is also carried
+        # when it lies outside the replaced window and is not stored elsewhere;
+        # stored rows remain independently discoverable by the retention sweep.
+        newly_compacted = [
+            m for m in messages[start:end]
+            if not (isinstance(m, dict) and m.get("_compressed_summary"))
+        ]
+        named = pruned_archive_refs(newly_compacted)
+        # An unstored prior handoff can be the only remaining archive index. Carry its
+        # refs even when it falls inside this replacement window; stored handoffs keep
+        # their own index in the result-storage row and need not be copied.
+        prior_handoffs = [
+            msg for idx, msg in enumerate(messages)
+            if idx in scan.summary_indices and isinstance(msg, dict)
+            and not (msg.get(_DB_PERSISTED_MARKER) or isinstance(msg.get("_row_id"), int))
+        ]
+        named |= pruned_archive_refs(prior_handoffs)
+        # _assemble_compressed omits every earlier summary row from head/tail output,
+        # so such rows must not suppress the replacement summary's archive list.
+        kept = [
+            msg for idx, msg in enumerate(messages)
+            if (idx < start or idx >= max(end, scan.tail_start)) and idx not in scan.summary_indices
+        ]
+        kept.append({"content": summary})
+        return self._assemble_compressed(messages, start, end, scan, summary + archive_list_for_summary(named, kept))
 
     def _offload_window_results(
         self, plan: list[dict[str, Any]], start: int, end: int,

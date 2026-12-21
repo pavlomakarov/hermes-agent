@@ -132,7 +132,7 @@ def test_a_stored_handoff_keeps_its_own_list_and_an_unstored_one_carries_it(home
     session store the old summary is the list's only copy, so its paths carry forward instead of vanishing."""
     from session_rules.turns import _DB_PERSISTED_MARKER
     from tools.results import ARCHIVE_LIST_HEADING, pruned_archive_refs
-    msgs = _transcript()
+    msgs = _transcript(n=8)
     previous: set[str] = set()
     for rnd in range(3):
         c = _compressor()  # a fresh process per round: the prior summary comes only from the handoff row
@@ -146,7 +146,7 @@ def test_a_stored_handoff_keeps_its_own_list_and_an_unstored_one_carries_it(home
         previous = listed
         if stored:
             summary_row[_DB_PERSISTED_MARKER] = True  # what the commit stamps on the live handoff
-        msgs = msgs + _next_batch(rnd + 1)
+        msgs = msgs + _next_batch(rnd + 1, n=8)
 
 
 def test_an_unstored_handoff_in_the_protected_head_keeps_its_archives_listed():
@@ -163,6 +163,20 @@ def test_an_unstored_handoff_in_the_protected_head_keeps_its_archives_listed():
     out = c._assemble_with_archive_list(rows, 1, 2, scan, c._with_summary_prefix("new"))
     assert pruned_archive_refs(out) == {"cache/pruned/old.txt"}
 
+
+def test_archive_list_caps_references_and_reports_omissions(home):
+    from tools.results import ARCHIVE_LIST_HEADING, archive_list_for_summary
+
+    refs = {f"cache/pruned/item_{i:02d}.txt" for i in range(25)}
+    for ref in refs:
+        path = home / ref
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("archived", encoding="utf-8")
+
+    rendered = archive_list_for_summary(refs, [])
+    assert rendered.count(f"\n- {home}/cache/pruned/") == 20
+    assert ARCHIVE_LIST_HEADING in rendered
+    assert "5 earlier archived tool output file(s) omitted" in rendered
 
 def test_stripping_removes_only_generated_list_blocks_not_a_quoted_heading():
     from tools.results import ARCHIVE_LIST_HEADING, strip_archive_list

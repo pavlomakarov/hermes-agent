@@ -10,7 +10,6 @@ import stat
 import subprocess
 import tempfile
 import threading
-import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -156,7 +155,9 @@ class SSHEnvironment(BaseEnvironment):
         _acquire_control_socket_ref(self.control_socket)
         self._socket_ref_held = True
         self._sync_manager = None  # cleanup() reads it; set before anything below can raise
-        self._pending_remote_kills: list[subprocess.Popen] = []  # cleanup() lets these land first
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_started = False
+        self._cleanup_complete = False
         try:
             _ensure_ssh_available()
             self._establish_connection()
@@ -397,48 +398,31 @@ class SSHEnvironment(BaseEnvironment):
         proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
         return proc
 
-    def _kill_process(self, proc):
-        """Kill ``proc``'s remote command over a separate ssh (the ControlMaster when one is up),
-        then the local client. Killing only the client closes the channel: sshd does not signal a
-        session without a pty, so the command kept running on the host. Never waits for the round
-        trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too."""
-        pidfile = getattr(proc, "_hermes_exec_pidfile", None)
-        if pidfile:
-            argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
-            killer = launch_remote_kill(argv, label="ssh-remote-kill")
-            if killer is not None:
-                self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]
-        super()._kill_process(proc)
-
-    def _finalizer_cleanup(self) -> None:
-        # The fallback dir goes only after the LAST cleanup() (a poller still reconnects through a
-        # cleaned-up env), and after it, not before: a weakref finalizer runs ahead of __del__ in
-        # cyclic GC and at exit, and sync_back() would then connect through a deleted ControlPath.
-        # This runs on the finalizer worker when __del__ hands the cleanup off.
-        super()._finalizer_cleanup()
-        if getattr(self, "_owns_control_dir", False):
-            shutil.rmtree(self.control_dir, ignore_errors=True)
+    def __del__(self):
+        # Garbage collection is not a lifecycle boundary: never perform filesystem or SSH I/O.
+        pass
 
     def cleanup(self):
-        self.stop_all_processes()
-        if self._sync_manager:
-            logger.info("SSH: syncing files from sandbox...")
-            self._sync_manager.sync_back()
-        # Kills still in flight may ride the ControlMaster ``-O exit`` closes below: let them land
-        # first (bounded once for all of them; they were launched concurrently).
-        wait_remote_kills(self._pending_remote_kills)
-        self._pending_remote_kills = []
-        close_shared = True
-        if getattr(self, "_socket_ref_held", False):
-            self._socket_ref_held = False
-            close_shared = _release_control_socket_ref(self.control_socket)
-        if not close_shared:
+        """Idempotent blocking primitive; lifecycle callers must dispatch off event loops."""
+        lock = getattr(self, "_cleanup_lock", None)
+        if lock is None:
             return
-        for socket in self._control_sockets():
-            if not socket.exists():
-                continue
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", "--", self._target]
-                subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
-            with contextlib.suppress(OSError):
-                socket.unlink()
+        with lock:
+            if self._cleanup_complete:
+                return
+            self._cleanup_started = True
+            self.stop_all_processes()
+            if self._sync_manager:
+                logger.info("SSH: syncing files from sandbox...")
+                self._sync_manager.sync_back()
+            for socket in self._control_sockets():
+                if not socket.exists():
+                    continue
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", f"{self.user}@{self.host}"]
+                    subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
+                with contextlib.suppress(OSError):
+                    socket.unlink()
+            if getattr(self, "_owns_control_dir", False):
+                shutil.rmtree(self.control_dir, ignore_errors=True)
+            self._cleanup_complete = True
