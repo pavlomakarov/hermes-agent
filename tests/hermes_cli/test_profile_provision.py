@@ -390,3 +390,27 @@ def test_validating_in_another_home_runs_under_multiplex_semantics(launch, monke
     provision_profile(ProfileCreateRequest(name="a", provider="p", model="m", model_validate_in=launch))
     provision_profile(ProfileCreateRequest(name="b", provider="p", model="m", model_validate_in=other))
     assert (seen, is_multiplex_active()) == ([False, True], False)
+
+
+@pytest.mark.parametrize("via_wrapper", [False, True])
+def test_knowledge_bootstrap_refusal_rolls_back_before_notification(launch, monkeypatch, via_wrapper):
+    from hermes_cli import knowledge_bootstrap_local, profile_memory_config
+
+    calls = []
+    def refuse(name, stage):
+        calls.append((name, stage))
+        raise ValueError("fixture broker refusal")
+    monkeypatch.setattr(knowledge_bootstrap_local, "prepare", refuse)
+    monkeypatch.setattr(profiles, "_maybe_register_gateway_service", lambda name: calls.append(("register", name)))
+    monkeypatch.setattr(profiles, "_notify_multiplexer", lambda name: calls.append(("notify", name)))
+    monkeypatch.setattr(profile_memory_config, "notify_memory_provider", lambda *args: calls.append(("memory",)))
+    if via_wrapper:
+        with pytest.raises(ValueError, match="fixture broker refusal"):
+            provision_profile(ProfileCreateRequest(name="refused"))
+    else:
+        with pytest.raises(ValueError, match="fixture broker refusal"):
+            profiles.create_profile("refused")
+    assert not (launch / "profiles" / "refused").exists()
+    assert calls and calls[0][0] == "refused"
+    assert not any(call[0] in {"register", "notify", "memory"} for call in calls)
+    assert not list((launch / "profiles").glob(".refused*"))

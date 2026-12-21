@@ -1407,6 +1407,8 @@ def create_profile(
             if stripped:
                 logger.info("profile %s: cloned without messaging channels %s", canon, stripped)
         finish_profile_layout(staging, no_skills=no_skills, clone_all=clone_all, description=description, soul=soul)
+        from hermes_cli.knowledge_bootstrap_local import prepare as _prepare_knowledge
+        _prepare_knowledge(canon, staging)
         publish_staging(staging, profile_dir, lambda: _profile_exists_error(canon))
     except BaseException:
         discard_unpublished_vault_key(clone_key)
@@ -2142,6 +2144,8 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
 
 def import_profile(archive_path: str, name: Optional[str] = None) -> Path:
     """Import a profile from a tar.gz archive."""
+    from hermes_cli.knowledge_bootstrap_local import deny_alternate_ingress
+    deny_alternate_ingress()
     archive = Path(archive_path)
     if not archive.exists():
         raise FileNotFoundError(f"Archive not found: {archive}")
