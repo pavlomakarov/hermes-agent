@@ -25,15 +25,6 @@ def _open_provision(req):
  opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_NoRedirect())
  return opener.open(req,timeout=180)
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
- def redirect_request(self, req, fp, code, msg, headers, newurl):
-  return None
-
-def _open_provision(req):
- # The nonce is identity-scoped; never send it through environment proxies or redirects.
- opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_NoRedirect())
- return opener.open(req,timeout=180)
-
 def prepare(name,stage):
  p=policy()
  if p is None:return
