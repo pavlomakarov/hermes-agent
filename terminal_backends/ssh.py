@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -155,6 +156,7 @@ class SSHEnvironment(BaseEnvironment):
         _acquire_control_socket_ref(self.control_socket)
         self._socket_ref_held = True
         self._sync_manager = None  # cleanup() reads it; set before anything below can raise
+        self._pending_remote_kills: list[subprocess.Popen] = []
         self._cleanup_lock = threading.Lock()
         self._cleanup_started = False
         self._cleanup_complete = False
@@ -193,6 +195,18 @@ class SSHEnvironment(BaseEnvironment):
         digest = hashlib.sha256(" ".join(send_env).encode()).hexdigest()[:8]
         return plain.with_name(f"{plain.stem[:8]}{digest}.sock")
 
+    def _multiplex_options(self, send_env: tuple[str, ...] = (), *, start_master: bool = False) -> list[str]:
+        if not _SSH_MULTIPLEX:
+            return []
+        if getattr(self, "_cleanup_started", False):
+            # Retained pollers may reconnect, but must not revive a socket we released
+            # or rely on an owned fallback directory that cleanup removes.
+            return ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
+        opts = ["-o", f"ControlPath={self._control_socket_for(send_env)}"]
+        if start_master:
+            opts.extend(["-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
+        return opts
+
     def _control_sockets(self) -> list[Path]:
         """The plain socket plus every SendEnv-set sibling (shared 8-char target prefix)."""
         plain = Path(self.control_socket)
@@ -212,9 +226,7 @@ class SSHEnvironment(BaseEnvironment):
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
-        if _SSH_MULTIPLEX:
-            cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
-                        "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
+        cmd.extend(self._multiplex_options(send_env, start_master=True))
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
         # A peer that stops answering (NAT/firewall idle expiry, a suspended host) is dropped after
         # ~45 s instead of every command riding the dead master until its own timeout; the probes
@@ -273,7 +285,7 @@ class SSHEnvironment(BaseEnvironment):
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
-        scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
+        scp_cmd = ["scp"] + self._multiplex_options()
         scp_cmd += self._target_flags("-P") + [host_path, f"{self._target}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
         if result.returncode != 0:
@@ -398,6 +410,19 @@ class SSHEnvironment(BaseEnvironment):
         proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
         return proc
 
+    def _kill_process(self, proc):
+        """Kill ``proc``'s remote command over a separate ssh (the ControlMaster when one is up),
+        then the local client. Killing only the client closes the channel: sshd does not signal a
+        session without a pty, so the command kept running on the host. Never waits for the round
+        trip (``launch_remote_kill``); the base ``_force_kill_process`` (hard exit) lands here too."""
+        pidfile = getattr(proc, "_hermes_exec_pidfile", None)
+        if pidfile:
+            argv = self._build_ssh_command() + [shlex.join(bash_argv(exec_group_kill_script(pidfile)))]
+            killer = launch_remote_kill(argv, label="ssh-remote-kill")
+            if killer is not None:
+                self._pending_remote_kills = [*(p for p in self._pending_remote_kills if p.poll() is None), killer]
+        super()._kill_process(proc)
+
     def __del__(self):
         # Garbage collection is not a lifecycle boundary: never perform filesystem or SSH I/O.
         pass
@@ -415,11 +440,17 @@ class SSHEnvironment(BaseEnvironment):
             if self._sync_manager:
                 logger.info("SSH: syncing files from sandbox...")
                 self._sync_manager.sync_back()
-            for socket in self._control_sockets():
+            wait_remote_kills(self._pending_remote_kills)
+            self._pending_remote_kills = []
+            close_shared = True
+            if self._socket_ref_held:
+                self._socket_ref_held = False
+                close_shared = _release_control_socket_ref(self.control_socket)
+            for socket in self._control_sockets() if close_shared else ():
                 if not socket.exists():
                     continue
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", f"{self.user}@{self.host}"]
+                    cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", "--", self._target]
                     subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
                 with contextlib.suppress(OSError):
                     socket.unlink()

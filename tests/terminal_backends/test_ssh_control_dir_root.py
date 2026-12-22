@@ -91,50 +91,48 @@ def test_squatted_name_is_refused_and_backend_still_gets_a_private_dir(
 
 
 @pytest.mark.platforms("posix")
-def test_fallback_dir_outlives_cleanup_and_goes_with_its_env(shared_root, monkeypatch):
-    monkeypatch.setattr(ssh_mod.logger, "disabled", True)  # a captured record's exc traceback pins the env
-    for name in ("hermes-ssh", f"hermes-ssh-{os.getuid()}"):  # windows-footgun: ok — posix-only test
-        (shared_root / name).write_text("x", encoding="utf-8")  # squat both names: forces mkdtemp
-    fallback = ssh_mod.SSHEnvironment(host="h", user="u", probe_only=True)
-    fallback_dir = fallback.control_dir
-    fallback.cleanup()
-    assert fallback_dir.is_dir()  # cleanup_stops_processes=False: a poller's next call reconnects through it
-    del fallback
-    gc.collect()
-    (shared_root / f"hermes-ssh-{os.getuid()}").unlink()  # windows-footgun: ok
+def test_fallback_poller_reconnects_without_a_retired_socket(shared_root, monkeypatch):
+    for name in ("hermes-ssh", f"hermes-ssh-{os.getuid()}"):
+        (shared_root / name).write_text("x", encoding="utf-8")
+    env = ssh_mod.SSHEnvironment(host="h", user="u", probe_only=True)
+    fallback = env.control_dir
+    assert env._owns_control_dir
+    assert f"ControlPath={env.control_socket}" in env._build_ssh_command()
+    env.cleanup()
+    assert not fallback.exists()
+    seen = []
+
+    def capture(argv, *, timeout):
+        seen.append(argv)
+        return ssh_mod.subprocess.CompletedProcess(argv, 0, "done", "")
+
+    monkeypatch.setattr(ssh_mod, "run_capture", capture)
+    assert env._run_ssh("poll fixture", timeout=1).stdout == "done"
+    assert seen[0][-2:] == ["u@h", "poll fixture"]
+    assert {"ControlPath=none", "ControlMaster=no"} <= set(seen[0])
+    assert all(str(fallback) not in arg for arg in seen[0])
+    (shared_root / f"hermes-ssh-{os.getuid()}").unlink()
     shared = ssh_mod.SSHEnvironment(host="h", user="u", probe_only=True)
     shared_dir = shared.control_dir
     shared.cleanup()
-    del shared
-    gc.collect()
-
-    assert not fallback_dir.exists()
-    assert shared_dir.is_dir()  # a per-user dir other instances share is kept
+    assert shared_dir.is_dir()
 
 
 @pytest.mark.platforms("posix")
-def test_last_cleanup_of_a_cyclic_env_still_has_its_fallback_dir(shared_root, monkeypatch):
-    """A synced env sits in a cycle (FileSyncManager holds its bound methods), so the cyclic GC
-    frees it, and its final cleanup() syncs back through the ControlPath: the dir must outlive it."""
-    monkeypatch.setattr(ssh_mod.logger, "disabled", True)  # a captured record's exc traceback pins the env
-    for name in ("hermes-ssh", f"hermes-ssh-{os.getuid()}"):  # windows-footgun: ok — posix-only test
-        (shared_root / name).write_text("x", encoding="utf-8")  # squat both names: forces mkdtemp
+def test_cyclic_env_finalization_performs_no_cleanup_io(shared_root, monkeypatch):
+    import weakref
+
+    monkeypatch.setattr(ssh_mod.logger, "disabled", True)
     env = ssh_mod.SSHEnvironment(host="h", user="u", probe_only=True)
-    fallback_dir, seen = env.control_dir, []
-
-    class SyncBack:
-        def __init__(self, upload_fn):
-            self.upload_fn = upload_fn  # a bound method of the env, like FileSyncManager's callbacks
-
-        def sync_back(self):
-            seen.append(fallback_dir.is_dir())
-
-    env._sync_manager = SyncBack(env._run_ssh)
+    env.cycle = env
+    ref = weakref.ref(env)
+    seen = []
+    monkeypatch.setattr(ssh_mod.SSHEnvironment, "cleanup", lambda self: seen.append("cleanup"))
+    monkeypatch.setattr(ssh_mod.shutil, "rmtree", lambda *a, **k: seen.append("rmtree"))
     del env
     gc.collect()
-
-    assert seen and all(seen)
-    assert not fallback_dir.exists()
+    assert ref() is None
+    assert not seen
 
 
 @pytest.mark.platforms("posix")
