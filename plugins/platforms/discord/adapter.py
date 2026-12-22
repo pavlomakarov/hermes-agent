@@ -2629,7 +2629,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
                 try:
-                    msg = await _elvea_discord_io(channel, "send", None, channel.send, content=chunk, reference=chunk_reference, **nonce_kwargs)
+                    msg = await channel.send(content=chunk, reference=chunk_reference, **nonce_kwargs)
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -2637,7 +2637,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await _elvea_discord_io(channel, "send", None, channel.send, content=chunk, reference=None, **nonce_kwargs)
+                        msg = await channel.send(content=chunk, reference=None, **nonce_kwargs)
                     else:
                         raise
                 message_ids.append(str(msg.id))
