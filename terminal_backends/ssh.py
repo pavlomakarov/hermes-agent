@@ -195,6 +195,18 @@ class SSHEnvironment(BaseEnvironment):
         digest = hashlib.sha256(" ".join(send_env).encode()).hexdigest()[:8]
         return plain.with_name(f"{plain.stem[:8]}{digest}.sock")
 
+    def _multiplex_options(self, send_env: tuple[str, ...] = (), *, start_master: bool = False) -> list[str]:
+        if not _SSH_MULTIPLEX:
+            return []
+        if getattr(self, "_cleanup_started", False):
+            # Retained pollers may reconnect, but must not revive a socket we released
+            # or rely on an owned fallback directory that cleanup removes.
+            return ["-o", "ControlPath=none", "-o", "ControlMaster=no"]
+        opts = ["-o", f"ControlPath={self._control_socket_for(send_env)}"]
+        if start_master:
+            opts.extend(["-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
+        return opts
+
     def _control_sockets(self) -> list[Path]:
         """The plain socket plus every SendEnv-set sibling (shared 8-char target prefix)."""
         plain = Path(self.control_socket)
@@ -214,9 +226,7 @@ class SSHEnvironment(BaseEnvironment):
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = ()) -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
-        if _SSH_MULTIPLEX:
-            cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
-                        "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
+        cmd.extend(self._multiplex_options(send_env, start_master=True))
         cmd.extend(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"])
         # A peer that stops answering (NAT/firewall idle expiry, a suspended host) is dropped after
         # ~45 s instead of every command riding the dead master until its own timeout; the probes
@@ -275,7 +285,7 @@ class SSHEnvironment(BaseEnvironment):
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
         self._run_ssh(f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}", timeout=10)
-        scp_cmd = ["scp"] + (["-o", f"ControlPath={self.control_socket}"] if _SSH_MULTIPLEX else [])
+        scp_cmd = ["scp"] + self._multiplex_options()
         scp_cmd += self._target_flags("-P") + [host_path, f"{self._target}:{remote_path}"]
         result = run_capture(scp_cmd, timeout=30)
         if result.returncode != 0:
