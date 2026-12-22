@@ -24,6 +24,9 @@ from agent.turn_context import (
 
 
 class _FakeTodoStore:
+    def begin_turn(self):
+        pass
+
     def has_items(self):
         return True
 
