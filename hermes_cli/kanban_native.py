@@ -435,6 +435,11 @@ def spawn_native(task, workspace: str, *, board=None) -> tuple[bool, int | None]
                 and kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'):
             return False, None
         route, home = load_selection(task)
+        if route is not None:
+            from hermes_cli.kanban_wsl_workspace import placement
+
+            if placement(conn, task) is not None:
+                raise RouteRejected('native executor admission changed after WSL workspace placement')
         if route is not None and route["adapter"] == "opencode":
             require_managed_pool_route(task, route)
         prior = conn.execute(

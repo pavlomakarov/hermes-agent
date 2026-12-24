@@ -2139,6 +2139,16 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
+        from hermes_cli import kanban_wsl_workspace as wsl
+
+        binding = wsl.binding(conn, claimed.id) if lane == 'ready' else None
+        if binding is not None:
+            from hermes_cli.kanban_native import load_selection
+
+            route, _ = load_selection(claimed)
+            if route is not None:
+                raise ValueError('WSL workspace binding cannot override native executor admission')
+            wsl.resolve(conn, claimed, binding, board=board)
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)

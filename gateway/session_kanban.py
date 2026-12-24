@@ -13,6 +13,7 @@ from persistence.core.errors import AuthorityRefusal
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_wsl_workspace as wsl
     from hermes_cli.profiles import resolve_profile_env
     authority, actor = connection.authority, connection.actor
     if not connection.native_owner or 'session:create' not in actor.capabilities:
@@ -42,7 +43,11 @@ def build_kanban_policy(connection, params, config):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            review = kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
+            placed = None if review else wsl.placement(conn, task)
+            if not review and wsl.binding(conn, task.id) is not None and placed is None:
+                raise AuthorityRefusal('workspace_unavailable')
+            if review:
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -50,6 +55,16 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
+    if placed is not None:
+        from terminal_backends.terminal_scope import build_profile_terminal_scope
+
+        try:
+            wsl.apply_terminal_workspace(build_profile_terminal_scope(authority.profile_id), placed)
+        except (ValueError, OSError) as exc:
+            raise AuthorityRefusal('workspace_unavailable') from exc
+        terminal = json.loads(policy.terminal_json)
+        terminal['TERMINAL_CWD'] = placed['worktree']
+        policy = replace(policy, terminal_json=json.dumps(terminal))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,

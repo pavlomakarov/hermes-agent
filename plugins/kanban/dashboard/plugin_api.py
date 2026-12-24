@@ -437,6 +437,12 @@ def get_task(
         task_d = _task_dict(
             task, latest_summary=kanban_db.latest_summary(conn, task_id),
             current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id))
+        from hermes_cli import kanban_wsl_workspace as wsl
+
+        executor_workspace = wsl.binding(conn, task_id)
+        if executor_workspace is not None:
+            task_d['executor_workspace'] = {'host': 'wsl', **executor_workspace}
+            task_d['executor_placement'] = wsl.placement(conn, task)
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
@@ -767,6 +773,25 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         return {"task": _task_dict(
             updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
         ) if updated else None}
+
+
+class BindWSLWorkspaceBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    repo: str
+    origin: str
+    head: str
+
+
+@router.put("/tasks/{task_id}/executor-workspace/wsl")
+def bind_wsl_workspace(task_id: str, payload: BindWSLWorkspaceBody, board: Optional[str] = Query(None)):
+    """Dashboard operator control; not a worker tool or a combined release."""
+    from hermes_cli import kanban_wsl_workspace as wsl
+
+    with _board_conn(board) as (_board, conn):
+        _require_task(conn, task_id)
+        with _map_errors(400, ValueError), _map_errors(409, RuntimeError):
+            spec = wsl.bind(conn, task_id, **payload.model_dump())
+        return {"task_id": task_id, "executor_workspace": {"host": "wsl", **spec}}
 
 
 @router.delete("/tasks/{task_id}")
