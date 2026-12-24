@@ -142,6 +142,29 @@ def _run(
 
 
 
+def test_post_turn_hook_receives_minimal_finalized_snapshot():
+    agent = _StubAgent(raise_in=())
+    calls = []
+
+    def capture(name, _logger, **kwargs):
+        calls.append((name, kwargs))
+        return []
+
+    with patch("agent.turn_finalizer._invoke_hook_safely", side_effect=capture):
+        _run(agent, final_response="final answer", api_call_count=2, turn_exit_reason="text_response(stop)")
+
+    post_turn = [kwargs for name, kwargs in calls if name == "post_turn"]
+    assert len(post_turn) == 1
+    payload = post_turn[0]
+    assert payload["session_id"] == "sess-1"
+    assert payload["turn_id"] == "turn-1"
+    assert payload["user_message"] == "do a thing"
+    assert payload["final_response"] == "final answer"
+    assert payload["turn_tools"] == ["read_file"]
+    assert "messages" not in payload  # do not broadcast the transcript to every post-turn observer
+
+
+
 @pytest.mark.parametrize(
     "step", ["save_trajectory", "cleanup_task_resources", "persist_session"]
 )
@@ -182,7 +205,7 @@ def test_clean_turn_has_no_cleanup_errors_key():
     ("persist_disabled", "expected_calls"),
     [
         (True, ["transform_llm_output"]),
-        (False, ["transform_llm_output", "post_llm_call", "on_session_end"]),
+        (False, ["transform_llm_output", "post_llm_call", "on_session_end", "post_turn"]),
     ],
 )
 def test_persist_disabled_turn_skips_session_end_hook(

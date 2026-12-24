@@ -105,6 +105,41 @@ def test_pre_verify_preserves_composed_report_at_budget_limit(agent, monkeypatch
     assert not result["messages"][1].get("_pre_verify_synthetic")
 
 
+def test_finish_judge_runs_on_unedited_turn_with_real_user_context(agent, monkeypatch):
+    agent.max_iterations = 2
+    agent.iteration_budget.max_total = 2
+    answers = iter([_response("partial response"), _response("verified final report")])
+
+    def model_call(_api_kwargs):
+        agent._turn_file_mutation_paths = set()
+        return next(answers)
+
+    agent._interruptible_api_call = model_call
+    agent._handle_max_iterations = MagicMock(return_value="replacement summary")
+    calls = []
+
+    def finish_hook(**kwargs):
+        calls.append(kwargs)
+        return "continue the authorized work"
+
+    with (
+        patch("agent.turn_stop_gates._finish_judge_limit", return_value=1),
+        patch("agent.verify_hooks.max_verify_nudges", return_value=0),
+        patch("hermes_cli.plugins.has_hook", side_effect=lambda name: name == "pre_verify"),
+        patch("hermes_cli.plugins.get_pre_verify_continue_message", side_effect=finish_hook),
+        patch("hermes_cli.plugins.invoke_hook", return_value=[]),
+    ):
+        result = agent.run_conversation("Complete the authorized task without edits.")
+
+    assert len(calls) == 1
+    assert calls[0]["trigger"] == "finish"
+    assert calls[0]["user_message"] == "Complete the authorized task without edits."
+    assert calls[0]["changed_paths"] == []
+    assert calls[0]["turn_tools"] == []
+    assert result["final_response"] == "verified final report"
+    assert result["completed"] is True
+
+
 def test_intermediate_ack_uses_summary_instead_of_premature_text(agent, monkeypatch):
     agent.valid_tool_names = ["web_search"]
     agent._intent_ack_continuation = True

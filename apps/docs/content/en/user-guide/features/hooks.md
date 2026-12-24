@@ -475,6 +475,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `on_session_start` | Observer | First turn of a new session; return ignored. | `session_id`, `model`, `platform` | Identifiers and routing metadata only. |
 | `on_session_open` | Observer | Once each time a client creates or opens a local session (CLI, TUI, Desktop, ACP, kanban/A2A workers), in the gateway under the session's agent, before its first turn; never for messaging chats. Timeout-bounded; return ignored. | `session_id`, `platform`, `reason` (`create` or `resume`) | Session identifiers only. |
 | `on_session_end` | Observer | Canonically at each turn finalization; CLI/TUI exits have additional reduced legacy shapes. Return ignored. | Canonical: `session_id`, `task_id`, `turn_id`, `completed`, `failed`, `interrupted`, `turn_exit_reason`, `model`, `platform`, plus `failure_class`, `failure_retryable`, `failure_resets_at`, `failure_attempts` (set only when the provider kept failing, else `null`); exit paths may add `reason`/`api_request_id` and omit fields. | IDs, model/platform, and outcome; canonical payload has no message body. |
+| `post_turn` | Observer | After the canonical per-turn finalizer and `on_session_end`, when session persistence is enabled; not a veto and not the CLI-exit handler. Return ignored. | `session_id`, `task_id`, `turn_id`, `completed`, `failed`, `interrupted`, `turn_exit_reason`, `model`, `platform`, `user_message`, `final_response`, `turn_tools` | Full user request and final response; keep local. Trusted profile/channel/thread route is read separately with `ctx.turn_route()`. Excluded from generic outbound webhooks. |
 | `on_session_finalize` | Observer | CLI/TUI/gateway teardown through `finalize_session`; gateway shutdown may finalize without a reset. Return ignored. | Surface-dependent `session_id`, `platform`, optionally `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
 | `on_session_reset` | Observer | CLI/TUI session boundary and gateway after the replacement session exists; return ignored. | CLI: `session_id`, `platform`, `reason`; TUI: `session_id`, `platform`; gateway: those plus `reason`, `old_session_id`, `new_session_id` | Session and routing identifiers. |
 | `on_session_delete` | Observer | After a session delete or deliberate archive commits (CLI, TUI, Desktop/dashboard, gateway API, sweeps, prune); return ignored. | `session_id`, `reason`, `profile`, optional `deleted_ids` (full set when more than one row went), `sessions_dir` | Session identifiers only; no message content. |
@@ -1099,6 +1100,30 @@ def on_end(session_id, completed, interrupted, **kwargs):
 def register(ctx):
     ctx.register_hook("on_session_start", on_start)
     ctx.register_hook("on_session_end", on_end)
+```
+
+---
+
+### `post_turn`
+
+Fires in the canonical `turn_finalizer.py` path after `on_session_end`, when session persistence is enabled. It is an observer after the model loop has finished: a return value is ignored, and it cannot resume that same loop. It receives only the request, final response, and tool names—not the full transcript. Text is not size-capped at the hook boundary, so keep it local and bound any downstream processing. The payload may include failed or interrupted turn outcomes; plugins should check `completed` and their configured policy before taking action. This hook does not run from the CLI exit handler.
+
+A plugin can use `ctx.turn_route()` to obtain the trusted exact `profile`, `platform`, `channel_id`, `thread_id`, and `session_key` for the current messaging turn. Treat `None` or any missing scope field as denied; never infer a route from process environment, user text, or a plugin config alone. `ctx.inject_message(..., session_key=route["session_key"])` queues a separate turn only when the plugin has the explicit `allow_gateway_injection` capability. This is not a substitute for an in-loop gate such as `pre_verify`.
+
+Because this payload contains raw user and assistant text, `post_turn` is intentionally rejected by the generic `hooks.outbound` webhook event parser. Keep it inside a profile-local plugin and apply exact allow/deny scope checks before any continuation.
+
+**Callback signature:**
+
+```python
+def after_turn(session_id: str, task_id: str, turn_id: str,
+               completed: bool, failed: bool, interrupted: bool,
+               turn_exit_reason: str, model: str, platform: str,
+               user_message: str, final_response: str | None,
+               turn_tools: list[str], **kwargs):
+    route = ctx.turn_route()
+    if route is None:
+        return
+    # Validate the exact route against the plugin's explicit allow/deny rules.
 ```
 
 ---
