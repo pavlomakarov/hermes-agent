@@ -1998,6 +1998,7 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | `post_auxiliary_call` | After that attempt returns or raises | `pre_auxiliary_call` fields plus `api_duration: float, finish_reason, response_model, usage: dict \| None, response: dict \| None, error: str \| None, error_type: str \| None` | ignored |
 | [`on_session_start`](../../user-guide/features/hooks.md#on_session_start) | New session created (first turn only) | `session_id: str, model: str, platform: str` | ignored |
 | [`on_session_end`](../../user-guide/features/hooks.md#on_session_end) | End of every `run_conversation` call + CLI exit | `session_id: str, completed: bool, interrupted: bool, model: str, platform: str` | ignored |
+| [`post_turn`](../../user-guide/features/hooks.md#post_turn) | After canonical per-turn finalization, with persistence enabled | request, final response and tool names (no full transcript; text is not size-capped at the hook boundary); call `ctx.turn_route()` for trusted exact routing metadata | ignored; may queue a separate turn only through the explicitly granted injection capability |
 | [`on_session_finalize`](../../user-guide/features/hooks.md#on_session_finalize) | CLI/gateway tears down an active session | `session_id: str \| None, platform: str` | ignored |
 | [`on_session_reset`](../../user-guide/features/hooks.md#on_session_reset) | Gateway swaps in a new session key (`/new`, `/reset`) | `session_id: str, platform: str` | ignored |
 | [`on_session_delete`](../../user-guide/features/hooks.md#on_session_delete) | A session delete or deliberate archive commits (every surface, sweeps, prune) | `session_id: str, reason: str, profile: str \| None`, optional `deleted_ids: list[str]`, `sessions_dir: str` | ignored |
@@ -2949,8 +2950,27 @@ These are documented with the feature they belong to:
 | `ctx.post_card(card, *, session_key=None, origin=None)` / `await ctx.apost_card(...)` | Posts a card into a conversation without a model turn (needs the `conversation.cards` capability) | [Posting a card](../../user-guide/features/plugins.md#posting-a-card) |
 | `ctx.call_mcp(server, tool, arguments=None, timeout=30)` | Calls a tool on a configured MCP server listed in the plugin's `mcp_allowlist` | [Calling MCP servers from plugins](../../user-guide/features/plugins.md#calling-mcp-servers-from-plugins) |
 | `ctx.session_cwd()` / `ctx.session_surface()` | The calling session's working directory and client or messaging platform | [Plugin code inside the gateway](../../user-guide/features/plugins.md#plugin-code-inside-the-gateway) |
+| `ctx.turn_route()` | Trusted exact current-turn profile/platform/channel/thread/session key, or `None` when unavailable or contradictory | [Trusted turn routing](#trusted-turn-routing) |
 | `ctx.register_tts_provider(provider)` | Adds a Python text-to-speech engine | [Python plugin providers](../../user-guide/features/tts.md#python-plugin-providers) |
 | `ctx.register_transcription_provider(provider)` | Adds a Python speech-to-text engine | [Python plugin providers (STT)](../../user-guide/features/tts.md#python-plugin-providers-stt) |
+
+### Trusted turn routing
+
+`ctx.turn_route()` returns a read-only route snapshot derived from the gateway-bound session key and cross-checked against task-local session metadata:
+
+```python
+{
+    "profile": "operator",
+    "platform": "discord",
+    "channel_id": "...",  # parent channel for a thread
+    "thread_id": "..." or None,
+    "session_key": "...",
+}
+```
+
+It returns `None` for detached forks, delegated children, malformed keys, missing thread-parent metadata, or conflicting profile/platform/channel/thread anchors. A route is not an authorization grant. Use an explicit exact allowlist, let deny rules override allows, and fail closed when any required field is absent. Never treat a profile name, route string, or plugin configuration as a grant of tools or cross-profile access.
+
+For a `post_turn` observer that queues a follow-up, install the plugin in the target profile, check the exact route, and request `allow_gateway_injection` explicitly. The injected message starts a new turn; it does not rewind the completed turn. The Stack 38/core finish-gate path is distinct: it must use the supported in-loop gate and keep dependency dispatch, worker policy, STOP, and approval boundaries enforced by the host.
 
 ### Mid-run plugin loading: what activates now vs next session
 

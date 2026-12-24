@@ -615,3 +615,11 @@ class TestDelivery:
         assert len(http_server.captured) == 1
         payload = json.loads(http_server.captured[0]["body"])
         assert payload["session_id"] == "exit_test"
+
+
+def test_post_turn_with_sensitive_text_is_not_an_outbound_webhook_event():
+    target = outbound_webhooks._parse_single_target(0, {
+        "url": "https://example.com/hook",
+        "events": ["post_turn"],
+    })
+    assert target is None

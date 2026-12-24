@@ -172,13 +172,18 @@ def _parse_single_target(index: int, raw: Any) -> Optional[WebhookTarget]:
     if url.lower().startswith("http://"):
         warn(".url uses plain http:// — payloads (including tool inputs) travel unencrypted. Prefer https.")
     events_raw = raw.get("events")
-    valid_list = ", ".join(sorted(VALID_HOOKS))
+    # post_turn intentionally carries the user's request and final answer for local supervisor
+    # plugins; never let a generic outbound webhook export that content.
+    webhook_safe_hooks = VALID_HOOKS - {"post_turn"}
+    valid_list = ", ".join(sorted(webhook_safe_hooks))
     if not isinstance(events_raw, list) or not events_raw:
         warn(" needs a non-empty 'events' list (valid: %s)", valid_list)
         return None
-    events: list[str] = [ev for ev in events_raw if ev in VALID_HOOKS]
+    events: list[str] = [ev for ev in events_raw if ev in webhook_safe_hooks]
     for ev in events_raw:
-        if ev not in VALID_HOOKS:
+        if ev == "post_turn":
+            warn(": post_turn contains sensitive turn text and is not webhookable")
+        elif ev not in webhook_safe_hooks:
             warn(": unknown event %r ignored (valid: %s)", ev, valid_list)
     if not events:
         warn(" has no valid events — skipped")

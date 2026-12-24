@@ -20,6 +20,75 @@ def session_key() -> str:
     return get_session_env("HERMES_SESSION_KEY", "")
 
 
+
+def turn_route() -> dict | None:
+    """Trusted, exact messaging route for the current turn, or ``None`` when it is unknown.
+
+    The session key is minted by the gateway. Parse it rather than assembling a route from
+    process environment, and cross-check the task-local session fields before exposing a route.
+    A thread's parent chat is the channel scope; ``thread_id`` is ``None`` for a channel-level
+    session. Detached forks and delegated children do not inherit this routing authority.
+    """
+    if _in_delegated_child() or fork_origin():
+        return None
+    from gateway.session import parse_session_key
+    from gateway.session_context import bound_session_env, bound_session_key
+
+    route_key = bound_session_key()
+    parsed = parse_session_key(route_key) if route_key else None
+    if not isinstance(parsed, dict):
+        return None
+
+    profile = bound_session_env("HERMES_SESSION_PROFILE")
+    parsed_profile = parsed.get("profile")
+    if profile and parsed_profile and profile != parsed_profile:
+        return None
+    profile = profile or parsed_profile
+    platform = parsed.get("platform")
+    bound_platform = bound_session_env("HERMES_SESSION_PLATFORM")
+    if not isinstance(profile, str) or not profile or not isinstance(platform, str) or not platform:
+        return None
+    if bound_platform and bound_platform != platform:
+        return None
+
+    chat_id = parsed.get("chat_id")
+    bound_chat_id = bound_session_env("HERMES_SESSION_CHAT_ID")
+    if not isinstance(chat_id, str) or not chat_id or (bound_chat_id and bound_chat_id != chat_id):
+        return None
+
+    parsed_parent = parsed.get("parent_chat_id")
+    bound_parent = bound_session_env("HERMES_SESSION_PARENT_CHAT_ID")
+    if parsed_parent and bound_parent and parsed_parent != bound_parent:
+        return None
+    parent_chat_id = bound_parent or parsed_parent
+
+    parsed_thread = parsed.get("thread_id")
+    bound_thread = bound_session_env("HERMES_SESSION_THREAD_ID")
+    if parsed_thread and bound_thread and parsed_thread != bound_thread:
+        return None
+    # A thread marker from task-local metadata cannot turn a channel session key into a thread route.
+    if bound_thread and not parsed_thread:
+        return None
+    thread_id = parsed_thread or None
+    if thread_id is not None and (not isinstance(thread_id, str) or not thread_id):
+        return None
+    # Thread rules need both the exact thread and its parent channel; stale parent IDs on channel
+    # routes are equally ambiguous and fail closed.
+    if thread_id and not parent_chat_id:
+        return None
+    if parent_chat_id and not thread_id:
+        return None
+    channel_id = parent_chat_id or chat_id
+
+    return {
+        "profile": profile,
+        "platform": platform,
+        "channel_id": channel_id,
+        "thread_id": thread_id,
+        "session_key": route_key,
+    }
+
+
 def session_surface() -> str:
     """``cli``/``tui``/``desktop``/``acp`` for a local session's turn, the messaging platform
     (``telegram``, ``discord``, ...) for a chat's turn, ``""`` outside any session."""

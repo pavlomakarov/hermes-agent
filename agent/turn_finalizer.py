@@ -992,6 +992,28 @@ def finalize_turn(
             platform=_platform,
             **turn_failure_fields(result, interrupted=interrupted),
         )
+        # This dedicated hook is an observer, not a veto: it can queue a bounded follow-up turn.
+        # Pass only the final user/assistant text and tool names, never the full transcript.
+        try:
+            from agent.turn_stop_gates import _turn_context
+            _, turn_tools = _turn_context(messages)
+        except Exception:
+            turn_tools = []
+        _invoke_hook_safely(
+            "post_turn", logger,
+            session_id=agent.session_id,
+            task_id=effective_task_id,
+            turn_id=turn_id,
+            completed=completed,
+            failed=failed,
+            interrupted=interrupted,
+            turn_exit_reason=_turn_exit_reason,
+            model=agent.model,
+            platform=_platform,
+            user_message=original_user_message,
+            final_response=final_response,
+            turn_tools=turn_tools,
+        )
 
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False

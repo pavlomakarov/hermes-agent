@@ -461,6 +461,16 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugins_injection import inject_plugin_message
         return inject_plugin_message(self, content, role, session_key=session_key, origin=origin)
 
+
+    def turn_route(self) -> dict | None:
+        """Trusted exact route for the current gateway turn; ``None`` when unavailable.
+
+        This is routing context, not an authorization grant. Profile/channel/thread scope must
+        still be checked by the caller, and missing metadata must be treated as denied.
+        """
+        from hermes_cli.plugin_session import turn_route
+        return turn_route()
+
     def session_cwd(self) -> str:
         """The calling session's recorded cwd, never the gateway's own (``plugin_session``)."""
         from hermes_cli.plugin_session import context_cwd
