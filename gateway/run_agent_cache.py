@@ -28,6 +28,27 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+_pressure_trim_slot = threading.Lock()
+
+
+def _schedule_allocator_pressure_trim() -> None:
+    """Return already-free glibc pages without evicting a mid-turn agent."""
+    if not _pressure_trim_slot.acquire(blocking=False):
+        return
+
+    def run_trim() -> None:
+        try:
+            from hermes_cli.mem_trim import trim_memory
+
+            trim_memory(reason="agent_cache_pressure_no_evictable", collect=False)
+        finally:
+            _pressure_trim_slot.release()
+
+    try:
+        threading.Thread(target=run_trim, daemon=True, name="allocator-pressure-trim").start()
+    except RuntimeError:
+        _pressure_trim_slot.release()
+
 # Override fields layered onto runtime kwargs when non-None (partial overrides don't clobber defaults).
 _OVERRIDE_APPLY_KEYS = (
     "provider", "requested_provider", "api_key", "base_url", "api_mode", "credential_pool", "capabilities", "max_tokens",
@@ -1076,6 +1097,7 @@ class GatewayAgentCacheMixin:
                     else " — memory will keep climbing until those turns finish."
                 ),
             )
+            _schedule_allocator_pressure_trim()
             return 0
         evicted_count = len(plan)
         logger.warning(
