@@ -2916,7 +2916,11 @@ class ContextCompressor(
         pruned = 0
         content_hashes: set = set()
         sv_names = skill_view_names_by_call_id(result)
-        seen_skills: set[str] = set()
+        seen_skills: set[tuple[str, str]] = set()
+        sv_files = {
+            str(_tc_get(tc, "id") or ""): str(_json_dict(_tc_get(_tc_get(tc, "function", {}), "arguments")).get("file_path") or "")
+            for m in result if m.get("role") == "assistant" for tc in m.get("tool_calls") or []
+        }
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
             content = msg.get("content") or ""
@@ -2927,8 +2931,9 @@ class ContextCompressor(
             sname = sv_names.get(tcid)
             if sname:
                 parsed = _json_dict(content)
-                if parsed.get("success") is True or "content" in parsed:
-                    skey = sname.lower()
+                # A repeat-view "unchanged" stub carries no body, so it supersedes nothing.
+                if not parsed.get("dedup") and (parsed.get("success") is True or "content" in parsed):
+                    skey = (sname.lower(), sv_files.get(tcid, ""))
                     if skey in seen_skills:
                         result[i] = {
                             **msg,
