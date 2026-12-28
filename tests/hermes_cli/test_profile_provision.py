@@ -485,7 +485,7 @@ def test_prepare_rejects_bad_broker_response_and_cleans_request(tmp_path, monkey
     with pytest.raises(ValueError, match="before publication"):
         hook.prepare("fresh", stage)
     assert not (stage / ".knowledge-provision-request.json").exists()
-    assert not (stage / "skills/knowledge-write/SKILL.md").exists()
+    assert (stage / "skills/knowledge-write/SKILL.md").is_file()
     assert "HK_KNOWLEDGE_CAP" not in (stage / ".env").read_text()
 
 
@@ -567,7 +567,7 @@ def test_prepare_rejects_bad_broker_response_and_cleans_request(tmp_path, monkey
     with pytest.raises(ValueError, match="before publication"):
         hook.prepare("fresh", stage)
     assert not (stage / ".knowledge-provision-request.json").exists()
-    assert not (stage / "skills/knowledge-write/SKILL.md").exists()
+    assert (stage / "skills/knowledge-write/SKILL.md").is_file()
     assert "HK_KNOWLEDGE_CAP" not in (stage / ".env").read_text()
 
 

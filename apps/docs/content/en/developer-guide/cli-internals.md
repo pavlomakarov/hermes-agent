@@ -8,6 +8,42 @@ description: "How hermes_cli is shaped: slash dispatch, config loaders, the skin
 
 Companion to `hermes_cli/AGENTS.md` (the rules) — this page holds the longer explanations.
 
+## Local Knowledge profile bootstrap
+
+`hermes_cli/knowledge_bootstrap_local.py` is a deployment-specific, mandatory pre-publication
+hook when the protected `/etc/hermes/knowledge-bootstrap-local.json` policy is present.
+Create/clone stages the Knowledge MCP binding and integrity-checked `knowledge-write` skill
+before calling the broker. A fresh `mirror_credentials=False` create starts from an empty
+config mapping, not the launch profile's model/provider configuration. Only the new Knowledge
+capability is added to its credential file. This does not change Hermes's existing root-auth
+fallback: not copying credentials is not equivalent to isolating access to root logins.
+
+The available broker contract is `POST /provision` with `profile`, staging basename `stage`,
+and `nonce`; readiness requires matching `profile` and `endpoint`, `ready: true`, and a
+43-character URL-safe capability. The client does not assume a revoke, status, or idempotent
+retry endpoint. Proxying and redirects are disabled.
+
+Before any provisioning request is sent, the client fsyncs an owner-only attempt receipt under
+`profiles/.knowledge-bootstrap-receipts/` beside the staging tree. Receipt files are mode 0600,
+their directory is 0700, and profile enumeration ignores it. Each records the profile, broker,
+stage, and nonce, but not the returned capability. **Treat the nonce as sensitive.** Receipt
+filenames use a separate random identifier, so reported paths do not expose the nonce.
+
+An attempt receipt deliberately says `outcome: unknown`: it records an intent, not a claim about
+remote rollback. Receipts remain even on success; the published profile's `.knowledge-bootstrap.json`
+links to its attempt with `attempt_receipt`. On response loss, interruption, disk failure, or
+failed publication, staging rollback removes local capabilities but preserves this audit trail.
+Before retrying an unsuccessful create, an operator must:
+
+1. Read the protected receipt locally; do not paste its nonce into logs or tickets.
+2. Correlate its profile/stage/nonce with the broker's operator records and any published marker.
+3. Use the broker's documented administrative recovery procedure to reconcile any grant, recording
+   the resolution alongside the retained receipt. Do not assume retry revokes an earlier grant.
+
+The broker implementation/admin recovery API is not shipped here. This client cannot guarantee
+remote grant deletion or automatic recovery; a surviving remote grant is tracked, not silently
+reported as revoked. Receipt persistence failure aborts before contacting the broker.
+
 ## Update pipeline
 
 User-facing behaviour (receipts, `--plan`, snapshot modes) is in
