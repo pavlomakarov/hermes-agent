@@ -144,10 +144,14 @@ class _Board:
 
     def diagnostics(self, tid: str, *, config: dict | None = None) -> list:
         from hermes_cli.kanban import _owner_interrupted_admission_facts
-        facts = _owner_interrupted_admission_facts(self.conn, [tid])
+        state = self.state(tid)
+        candidates = ({tid: state["current_run_id"]} if state["status"] == "running"
+                      and state["claim_lock"] and not state["claim_lock"].startswith(kb._host_prefix())
+                      else {})
+        facts = _owner_interrupted_admission_facts(self.conn, candidates)
         return kd.compute_task_diagnostics(
-            self.state(tid), self.events(tid), [], now=NOW, config=config or {},
-            owner_interrupted_admission=tid in facts)
+            state, self.events(tid), [], now=NOW, config=config or {},
+            owner_interrupted_admission=(tid, state["current_run_id"]) in facts)
 
 
 @pytest.fixture
@@ -163,9 +167,11 @@ def board(tmp_path, monkeypatch):
 def test_foreign_bound_lost_interrupted_attempt_is_diagnostic_only(board):
     run = board.dead_attempt("t_foreign", worker_bound=True, lock_host="other-host")
     row = board.state("t_foreign")
+    bound = next(e for e in reversed(board.events("t_foreign")) if e["kind"] == "worker_bound")
+    bound_pid = json.loads(bound["payload"])["pid"]
     board.event("t_foreign", run, "worker_lost",
                 {"reason": "EOF", "claim_lock": row["claim_lock"], "run_id": run,
-                 "pid": 99926, "bound": True}, NOW - 100)
+                 "pid": bound_pid, "bound": True}, NOW - 100)
     board.conn.commit()
     hits = [d for d in board.diagnostics("t_foreign")
             if d.kind == "stranded_foreign_bound_worker"]
@@ -177,7 +183,7 @@ def test_foreign_bound_lost_interrupted_attempt_is_diagnostic_only(board):
 
 
 @pytest.mark.parametrize("case", ["local", "live_claim", "fresh_heartbeat", "unbound",
-                                   "mismatched_loss_claim", "unreadable_admission"])
+                                   "mismatched_loss_claim", "mismatched_loss_pid", "unreadable_admission"])
 def test_foreign_bound_diagnostic_fails_closed_on_identity_and_lease_guards(board, case):
     admission = (None if case == "unreadable_admission" else ("terminal", "interrupted"))
     run = board.dead_attempt("t_guard", worker_bound=(case != "unbound"),
@@ -187,12 +193,41 @@ def test_foreign_bound_diagnostic_fails_closed_on_identity_and_lease_guards(boar
                              heartbeat_age=(10 if case == "fresh_heartbeat" else None))
     row = board.state("t_guard")
     lock = "other-generation:claim" if case == "mismatched_loss_claim" else row["claim_lock"]
+    bound_rows = [e for e in board.events("t_guard") if e["kind"] == "worker_bound"]
+    bound_pid = json.loads(bound_rows[-1]["payload"])["pid"] if bound_rows else 99926
+    if case == "mismatched_loss_pid":
+        bound_pid += 1
     board.event("t_guard", run, "worker_lost",
                 {"reason": "EOF", "claim_lock": lock, "run_id": run,
-                 "pid": 99926, "bound": True}, NOW - 100)
+                 "pid": bound_pid, "bound": True}, NOW - 100)
     board.conn.commit()
     assert not [d for d in board.diagnostics("t_guard")
                 if d.kind == "stranded_foreign_bound_worker"]
+
+
+def test_admission_fact_is_keyed_to_the_exact_current_run(board):
+    from hermes_cli.kanban import _owner_interrupted_admission_facts
+    run = board.dead_attempt("t_run_key", worker_bound=True, lock_host="other-host")
+    assert ("t_run_key", run) in _owner_interrupted_admission_facts(
+        board.conn, {"t_run_key": run})
+    assert not _owner_interrupted_admission_facts(
+        board.conn, {"t_run_key": run + 1})
+
+
+def test_newer_rebind_after_worker_loss_suppresses_foreign_diagnostic(board):
+    run = board.dead_attempt("t_rebind", worker_bound=True, lock_host="other-host")
+    row = board.state("t_rebind")
+    original = next(e for e in reversed(board.events("t_rebind")) if e["kind"] == "worker_bound")
+    pid = json.loads(original["payload"])["pid"]
+    board.event("t_rebind", run, "worker_lost",
+                {"reason": "EOF", "claim_lock": row["claim_lock"], "run_id": run,
+                 "pid": pid, "bound": True}, NOW - 200)
+    board.event("t_rebind", run, "worker_bound",
+                {"pid": pid + 1, "claim_lock": row["claim_lock"], "started_at": "later"}, NOW - 100)
+    board.conn.commit()
+    assert not [d for d in board.diagnostics("t_rebind")
+                if d.kind == "stranded_foreign_bound_worker"]
+
 
 
 def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board):
