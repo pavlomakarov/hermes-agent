@@ -745,11 +745,11 @@ def _handle_show(args: dict, **kw) -> str:
             "runs_total": len(all_runs),
             "runs_truncated": len(shown_runs) < len(all_runs),
         }
-        if include_full or is_own_worker:
+        if is_own_worker:  # duplicates the fields above; only a dispatcher worker needs it
             payload["worker_context"] = kb.build_worker_context(conn, tid)
         else:
             payload["worker_context_omitted"] = True
-        return json.dumps(payload)
+        return json.dumps(payload, ensure_ascii=False)
 
 
 @_kanban_handler("kanban_list")

@@ -678,3 +678,22 @@ async def test_codex_app_server_dispatch_forwards_compaction_trigger(trigger):
     assert agent._compress_context.call_args.kwargs["trigger"] == trigger
     assert agent._compress_context.call_args.kwargs["force"] is True
 
+
+
+@pytest.mark.asyncio
+async def test_compress_holds_claim_gate_so_no_turn_starts_on_old_history():
+    """A wake arriving mid-summary must wait: claimed turns take ``claim_gate``."""
+    gate = asyncio.Lock()
+    runner = _make_runner(_make_history())
+    live = SimpleNamespace(claim_gate=gate)
+    runner._cache_expiry_route = lambda key: (SimpleNamespace(sessions={"sess-1": live}), None, "sess-1")
+    seen = []
+
+    async def fake_run(*args, **kwargs):
+        seen.append(gate.locked())
+        return "done"
+
+    runner._run_manual_compression = fake_run
+    assert await runner._handle_compress_command(_make_event()) == "done"
+    assert seen == [True]
+    assert not gate.locked()

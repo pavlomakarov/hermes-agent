@@ -1571,3 +1571,11 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_show_include_full_outside_worker_has_no_duplicate_context(monkeypatch, worker_env):
+    from tools import kanban_tools as kt
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    raw = kt._handle_show({"task_id": worker_env, "include_full": True})
+    assert "worker_context" not in json.loads(raw)
+    assert "\\u" not in raw
