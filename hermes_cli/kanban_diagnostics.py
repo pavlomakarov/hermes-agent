@@ -736,6 +736,66 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_stale_foreign_bound_interrupted(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Name a settled, lost bound attempt hidden behind a foreign lease.
+
+    The admission fact is supplied by the conn-aware collector; this pure rule
+    never opens an owner store. Foreign PID/lock state is never interpreted as
+    local proof of death, and this diagnostic offers no reclaim or retry action.
+    """
+    if not cfg.get("_owner_interrupted_admission"):
+        return []
+    if _task_field(task, "status") != "running":
+        return []
+    from hermes_cli import kanban_db as kb
+    lock = str(_task_field(task, "claim_lock", "") or "")
+    if not lock or lock.startswith(kb._host_prefix()):
+        return []
+    expires = kb._to_epoch(_task_field(task, "claim_expires", None))
+    grace_seconds = float(cfg.get("stale_running_grace_seconds", 60 * 60))
+    if expires is None or now - expires < grace_seconds:
+        return []
+    hb = kb._to_epoch(_task_field(task, "last_heartbeat_at", None))
+    if hb is not None and now - hb <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
+        return []
+    run_id = _task_field(task, "current_run_id", None)
+    if run_id is None:
+        return []
+    current_events = []
+    for index, ev in enumerate(events):
+        if _task_field(ev, "run_id", None) != run_id or _event_kind(ev) not in {"worker_bound", "worker_lost"}:
+            continue
+        payload = _parse_payload(ev)
+        if payload.get("claim_lock") == lock and payload.get("run_id", run_id) == run_id:
+            current_events.append((index, _event_kind(ev), payload))
+    bounds = [entry for entry in current_events if entry[1] == "worker_bound"]
+    losses = [entry for entry in current_events if entry[1] == "worker_lost"]
+    if not bounds or not losses:
+        return []
+    latest_bound, latest_lost = bounds[-1], losses[-1]
+    if (latest_bound[0] >= latest_lost[0] or not latest_lost[2].get("bound")
+            or latest_bound[2].get("pid") is None
+            or latest_bound[2].get("pid") != latest_lost[2].get("pid")):
+        return []
+    task_id = str(_task_field(task, "id") or "")
+    age = now - expires
+    age_str = f"{age / 3600:.1f}h" if age >= 3600 else f"{int(age / 60)}m"
+    return [Diagnostic(
+        kind="stranded_foreign_bound_worker", severity="error",
+        title=f"Bound worker lost; foreign claim expired {age_str}",
+        detail=("The current run has matching bound-worker-loss evidence and its owner admission "
+                "settled as interrupted, but the claim belongs to another host. This host cannot "
+                "prove that foreign worker is dead and must not reclaim or retry it. An authorized "
+                "operator must verify the owner generation and reconcile any external effects before "
+                "recovery; terminal/interrupted does not prove that an external action did not happen."),
+        actions=[_cli_hint("Inspect this card", f"hermes kanban show {task_id}")],
+        first_seen_at=expires, last_seen_at=expires, count=1, run_id=run_id,
+        data={"claim_expires": expires, "expired_seconds": int(age),
+              "last_heartbeat_at": hb, "claim_host": "foreign",
+              "admission": "terminal/interrupted", "run_id": run_id},
+    )]
+
+
 def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
     """A ``running`` card whose claim expired >= cfg["stale_running_grace_seconds"]
     (default 1h) ago with no live recorded worker.
@@ -809,6 +869,7 @@ def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
 
 # Order matters: earlier rules render first on severity ties.
 _RULES: list[RuleFn] = [
+    _rule_stale_foreign_bound_interrupted,
     _rule_hallucinated_cards,
     _rule_triage_aux_unavailable,
     _rule_prose_phantom_refs,
@@ -886,6 +947,7 @@ def compute_task_diagnostics(
     now: Optional[int] = None,
     config: Optional[dict] = None,
     graph: Optional[dict] = None,
+    owner_interrupted_admission: bool = False,
 ) -> list[Diagnostic]:
     """Run every rule for one task; critical first, then error, warning; ties
     broken by most-recent ``last_seen_at``."""
@@ -894,6 +956,7 @@ def compute_task_diagnostics(
     cfg = {**DEFAULT_CONFIG, **config}
     if graph is not None:
         cfg["_graph"] = graph
+    cfg["_owner_interrupted_admission"] = bool(owner_interrupted_admission)
     if not _has_explicit_threshold(config) and "failure_limit" in config:
         cfg["failure_threshold"] = _positive_int(
             config.get("failure_limit"), DEFAULT_CONFIG["failure_threshold"],
