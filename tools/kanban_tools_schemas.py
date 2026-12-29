@@ -60,7 +60,7 @@ KANBAN_SHOW_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
-        "include_full": _prop("boolean", "Include all comments, runs, last 50 events, and duplicate worker_context string. Defaults to false for compact output."),
+        "include_full": _prop("boolean", "Include all comments, runs and last 50 events. Large: defaults to false for compact output."),
         "comments_limit": _prop("integer", "Maximum recent comments to return (default 10, max 200)."),
         "events_limit": _prop("integer", "Maximum recent events to return (default 10, max 50)."),
         "runs_limit": _prop("integer", "Maximum recent runs to return (default 5, max 50)."),

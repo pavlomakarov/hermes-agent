@@ -857,6 +857,13 @@ class GatewaySessionCommandsMixin:
                                                  trigger: Optional[str] = None) -> str:
         return (await _compress_codex_app_server_outcome(self, session_key, session_id, trigger=trigger)).text
 
+    def _compress_claim_gate(self, source):
+        """The ``claim_gate`` of the chat's live conversation: a turn (user message or internal wake)
+        arriving mid-summary is claimed only afterwards, on the compacted history."""
+        authority, _entry, owner = self._cache_expiry_route(self._session_key_for_source(source))  # ty: ignore[unresolved-attribute]
+        live = authority.sessions.get(owner) if authority is not None else None
+        return live.claim_gate if live is not None else contextlib.nullcontext()
+
     async def _handle_compress_command_inner(self, event: MessageEvent) -> str:
         """Handle /compress -- manually compress conversation context; ``/compress <focus>`` tells
         the summariser what to preserve. Flags/positional forms are parsed by the shared core."""
@@ -864,23 +871,24 @@ class GatewaySessionCommandsMixin:
 
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
-        try:
-            history = await self.async_session_store.load_transcript(session_entry.session_id)
-        except TranscriptReadError:
-            return history_unreadable()
-        if not history or len(history) < MIN_MESSAGES:
-            return t("gateway.compress.not_enough")
-        request = parse_compress_args(event.get_command_args() or "")
-        _agg_note = t("gateway.compress.aggressive_unsupported") if request.aggressive else ""
-        if request.aggressive and not request.preview:
-            return _agg_note
-        if request.preview:
-            return _compress_preview_reply(history, request.partial, request.keep_last, request.focus_topic, _agg_note)
-        try:
-            return await self._run_manual_compression(source, session_entry, history, request)
-        except Exception as e:
-            logger.warning("Manual compress failed: %s", e)
-            return t("gateway.compress.failed", error=e)
+        async with self._compress_claim_gate(source):
+            try:
+                history = await self.async_session_store.load_transcript(session_entry.session_id)
+            except TranscriptReadError:
+                return history_unreadable()
+            if not history or len(history) < MIN_MESSAGES:
+                return t("gateway.compress.not_enough")
+            request = parse_compress_args(event.get_command_args() or "")
+            _agg_note = t("gateway.compress.aggressive_unsupported") if request.aggressive else ""
+            if request.aggressive and not request.preview:
+                return _agg_note
+            if request.preview:
+                return _compress_preview_reply(history, request.partial, request.keep_last, request.focus_topic, _agg_note)
+            try:
+                return await self._run_manual_compression(source, session_entry, history, request)
+            except Exception as e:
+                logger.warning("Manual compress failed: %s", e)
+                return t("gateway.compress.failed", error=e)
 
     async def _run_manual_compression(self, source, session_entry, history: list, request, *,
                                       trigger: Optional[str] = None, session_agent=None) -> str:
