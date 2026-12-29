@@ -627,6 +627,20 @@ def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
     return by
 
 
+def _owner_interrupted_admission_facts(conn, task_ids):
+    """Minimal current-run facts for diagnostics; unreadable owner stores fail closed."""
+    from hermes_cli.kanban_owner_recovery import _admission_row, _owner_receipt
+    facts = set()
+    for task_id in task_ids:
+        try:
+            if _admission_row(_owner_receipt(conn, task_id)) == ("terminal", "interrupted"):
+                facts.add(task_id)
+        except Exception:
+            # Diagnostic collection must not turn an unreadable owner store into proof.
+            continue
+    return facts
+
+
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board via the same rule engine the dashboard uses."""
     from hermes_cli import kanban_diagnostics as kd
@@ -645,9 +659,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             task = kb.get_task(conn, args.task)
             if task is None:
                 return _err(f"no such task: {args.task}")
+            interrupted = _owner_interrupted_admission_facts(conn, [args.task])
             diags_by_task = {args.task: kd.compute_task_diagnostics(
                 task, kb.list_events(conn, args.task), kb.list_runs(conn, args.task),
-                graph=kb.task_graph_context(conn, args.task), config=diag_config)}
+                graph=kb.task_graph_context(conn, args.task), config=diag_config,
+                owner_interrupted_admission=args.task in interrupted)}
         else:
             # Fleet mode: pull all non-archived tasks + their events/runs.
             rows = list(conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall())
@@ -657,10 +673,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 ev_by = _rows_by_task(conn, "task_events", ids)
                 run_by = _rows_by_task(conn, "task_runs", ids)
                 graph_by = kb.task_graph_contexts(conn, ids)
+                interrupted = _owner_interrupted_admission_facts(conn, ids)
                 for r in rows:
                     tid = r["id"]
                     dl = kd.compute_task_diagnostics(r, ev_by.get(tid, []), run_by.get(tid, []),
-                                                     graph=graph_by.get(tid), config=diag_config)
+                                                     graph=graph_by.get(tid), config=diag_config,
+                                                     owner_interrupted_admission=tid in interrupted)
                     if dl:
                         diags_by_task[tid] = dl
 

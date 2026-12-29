@@ -139,12 +139,15 @@ class _Board:
 
     def events(self, tid: str) -> list:
         return self.conn.execute(
-            "SELECT kind, payload, created_at FROM task_events WHERE task_id = ? ORDER BY id",
+            "SELECT run_id, kind, payload, created_at FROM task_events WHERE task_id = ? ORDER BY id",
             (tid,)).fetchall()
 
     def diagnostics(self, tid: str, *, config: dict | None = None) -> list:
+        from hermes_cli.kanban import _owner_interrupted_admission_facts
+        facts = _owner_interrupted_admission_facts(self.conn, [tid])
         return kd.compute_task_diagnostics(
-            self.state(tid), self.events(tid), [], now=NOW, config=config or {})
+            self.state(tid), self.events(tid), [], now=NOW, config=config or {},
+            owner_interrupted_admission=tid in facts)
 
 
 @pytest.fixture
@@ -156,6 +159,41 @@ def board(tmp_path, monkeypatch):
 
 
 # --- the incident shape is named by diagnostics and reclaimed by the platform's own paths --
+
+def test_foreign_bound_lost_interrupted_attempt_is_diagnostic_only(board):
+    run = board.dead_attempt("t_foreign", worker_bound=True, lock_host="other-host")
+    row = board.state("t_foreign")
+    board.event("t_foreign", run, "worker_lost",
+                {"reason": "EOF", "claim_lock": row["claim_lock"], "run_id": run,
+                 "pid": 99926, "bound": True}, NOW - 100)
+    board.conn.commit()
+    hits = [d for d in board.diagnostics("t_foreign")
+            if d.kind == "stranded_foreign_bound_worker"]
+    assert len(hits) == 1
+    assert hits[0].data["admission"] == "terminal/interrupted"
+    assert hits[0].run_id == run
+    assert [a.kind for a in hits[0].actions] == ["cli_hint"]
+    assert "reclaim" not in hits[0].actions[0].payload["command"]
+
+
+@pytest.mark.parametrize("case", ["local", "live_claim", "fresh_heartbeat", "unbound",
+                                   "mismatched_loss_claim", "unreadable_admission"])
+def test_foreign_bound_diagnostic_fails_closed_on_identity_and_lease_guards(board, case):
+    admission = (None if case == "unreadable_admission" else ("terminal", "interrupted"))
+    run = board.dead_attempt("t_guard", worker_bound=(case != "unbound"),
+                             lock_host=(HOST if case == "local" else "other-host"),
+                             admission=admission,
+                             expires_age_seconds=(60 if case == "live_claim" else 7200),
+                             heartbeat_age=(10 if case == "fresh_heartbeat" else None))
+    row = board.state("t_guard")
+    lock = "other-generation:claim" if case == "mismatched_loss_claim" else row["claim_lock"]
+    board.event("t_guard", run, "worker_lost",
+                {"reason": "EOF", "claim_lock": lock, "run_id": run,
+                 "pid": 99926, "bound": True}, NOW - 100)
+    board.conn.commit()
+    assert not [d for d in board.diagnostics("t_guard")
+                if d.kind == "stranded_foreign_bound_worker"]
+
 
 def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board):
     """Every reclaim path declined this card and no diagnostic could see it; both must now act."""
