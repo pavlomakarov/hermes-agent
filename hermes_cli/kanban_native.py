@@ -380,6 +380,18 @@ def runtime_budget(task, route):
     return budget
 
 
+def require_native_worker() -> None:
+    """Fail before reserving a run if this installation cannot execute the worker."""
+    import importlib.util
+
+    try:
+        spec = importlib.util.find_spec("hermes_cli.kanban_native_worker")
+    except (ImportError, ModuleNotFoundError, ValueError) as exc:
+        raise RouteRejected("native worker module is unavailable") from exc
+    if spec is None or spec.loader is None:
+        raise RouteRejected("native worker module is unavailable")
+
+
 def reserve_receipt(conn, task, route: dict, *, workspace: str) -> None:
     """A durable at-most-once fence survives a dispatcher or supervisor crash."""
     from hermes_cli import kanban_db as kb
@@ -469,6 +481,7 @@ def spawn_native(task, workspace: str, *, board=None) -> tuple[bool, int | None]
                          fallback_snapshot=pin['snapshot'], chain_digest=pin['primary_digest'])
         if route is None:
             return False, None
+        require_native_worker()
         if route.get('owner_preplaced') is True:
             import time
             claim = conn.execute("""SELECT t.claim_expires AS task_expiry, r.claim_expires AS run_expiry
