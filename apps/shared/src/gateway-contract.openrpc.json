@@ -24498,6 +24498,115 @@
         "title": "InterruptStatus",
         "type": "string"
       },
+      "KanbanRecoveryParams": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "title": "Board",
+            "type": "string"
+          },
+          "tenant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "expected_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Run Id"
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "expected_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected State"
+          }
+        },
+        "required": [
+          "board",
+          "tenant",
+          "task_id",
+          "request_id",
+          "reason",
+          "expected_run_id",
+          "dry_run"
+        ],
+        "title": "KanbanRecoveryParams",
+        "type": "object"
+      },
+      "KanbanRecoveryResult": {
+        "additionalProperties": false,
+        "properties": {
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "reopen",
+              "workspace_retry"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "status": {
+            "const": "ready",
+            "title": "Status",
+            "type": "string"
+          },
+          "expected_state": {
+            "title": "Expected State",
+            "type": "string"
+          },
+          "applied": {
+            "title": "Applied",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "task_id",
+          "action",
+          "status",
+          "expected_state",
+          "applied"
+        ],
+        "title": "KanbanRecoveryResult",
+        "type": "object"
+      },
       "KanbanRunParams": {
         "additionalProperties": false,
         "properties": {
@@ -24555,6 +24664,82 @@
           "receipt"
         ],
         "title": "KanbanRunResult",
+        "type": "object"
+      },
+      "KanbanWorkspaceRetryParams": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "title": "Board",
+            "type": "string"
+          },
+          "tenant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "expected_run_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Run Id"
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "expected_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected State"
+          },
+          "workspace_kind": {
+            "const": "scratch",
+            "title": "Workspace Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "tenant",
+          "task_id",
+          "request_id",
+          "reason",
+          "expected_run_id",
+          "dry_run",
+          "workspace_kind"
+        ],
+        "title": "KanbanWorkspaceRetryParams",
         "type": "object"
       },
       "LanguageOption": {
@@ -55971,6 +56156,24 @@
       }
     },
     {
+      "name": "kanban.reopen",
+      "summary": "Owner-admitted leaf done-card recovery; preview then exact-state confirmation.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/KanbanRecoveryParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/KanbanRecoveryResult"
+        }
+      }
+    },
+    {
       "name": "kanban.run",
       "summary": "Native-owner only: admit the dispatcher's current claim on a kanban task.",
       "params": [
@@ -55985,6 +56188,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/KanbanRunResult"
+        }
+      }
+    },
+    {
+      "name": "kanban.workspace_retry",
+      "summary": "Owner-admitted allocator failure recovery from local dir to dispatcher scratch.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/KanbanWorkspaceRetryParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/KanbanRecoveryResult"
         }
       }
     },

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+from hermes_cli.kanban_recovery.outbox import consume_wakes
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -1384,7 +1385,6 @@ def _record_task_failure(
         )
         failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
 
-        # Per-task override wins over caller-supplied and default thresholds.
         task_override = _kb._row_get(row, "max_retries")
         if task_override is not None:
             effective_limit, limit_source = int(task_override), "task"
@@ -1393,7 +1393,6 @@ def _record_task_failure(
 
         if infrastructure or not (force_trip or failures >= effective_limit):
             if release_claim:
-                # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -1407,9 +1406,10 @@ def _record_task_failure(
                     "last_failure_error = ? WHERE id = ?",
                     (failures, error, task_id),
                 )
-            # Timeout/crash path's caller already emitted its own event.
             if end_run:
                 detail = {"failures": failures, "retry_status": retry_status}
+                if event_payload_extra:
+                    detail.update(event_payload_extra)
                 if infrastructure:
                     detail["infrastructure"] = True
                 run_id = _kb._end_run(
@@ -1418,8 +1418,6 @@ def _record_task_failure(
                 _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
             return False
 
-        # Spawn path (release_claim) is still running and also clears claim
-        # state; the timeout/crash path already did.
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -1438,7 +1436,6 @@ def _record_task_failure(
         }
         run_id = None
         if end_run:
-            # Only the spawn path has an open run to close.
             run_id = _kb._end_run(
                 conn, task_id, outcome="gave_up", status="gave_up", error=error,
                 metadata={
@@ -1447,6 +1444,7 @@ def _record_task_failure(
                     "effective_limit": effective_limit,
                     "limit_source": limit_source,
                     "retry_status": retry_status,
+                    **(event_payload_extra or {}),
                 },
             )
         if force_trip:
@@ -2112,7 +2110,6 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck.
         # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
         # operator-configured fallback exists, persist the assignment and proceed. This removes the
         # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
@@ -2148,6 +2145,9 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            event_payload_extra={"workspace_failure": {
+                "kind": claimed.workspace_kind, "path": claimed.workspace_path,
+            }},
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2355,6 +2355,8 @@ def _dispatch_once_locked(
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
+    if not dry_run:
+        consume_wakes(conn, kb=_kb)
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
@@ -2366,8 +2368,6 @@ def _dispatch_once_locked(
         return result
 
     ready_rows = _lane_rows(conn, "ready")
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".

@@ -6155,6 +6155,34 @@ export interface StoredTranscriptRow {
   truncated?: boolean | null
   [key: string]: unknown
 }
+export interface KanbanRecoveryParams {
+  board: string
+  tenant: string | null
+  task_id: string
+  request_id: string
+  reason: string
+  expected_run_id: number | null
+  dry_run: boolean
+  expected_state?: string | null
+}
+export interface KanbanRecoveryResult {
+  task_id: string
+  action: 'reopen' | 'workspace_retry'
+  status: 'ready'
+  expected_state: string
+  applied: boolean
+}
+export interface KanbanWorkspaceRetryParams {
+  board: string
+  tenant: string | null
+  task_id: string
+  request_id: string
+  reason: string
+  expected_run_id: number | null
+  dry_run: boolean
+  expected_state?: string | null
+  workspace_kind: 'scratch'
+}
 /** Open: the plugin's handler owns every other key. ``session_id`` names the session the call acts in and passes that session's authorization first. */
 export interface PluginRpcParams {
   session_id?: string | null
@@ -7874,8 +7902,12 @@ export interface CanonicalRpcMethods {
   'inbox.list': { params: InboxListParams; result: InboxListResult }
   /** Mark one Inbox item read (or unread): the session's shared last_read_at watermark. */
   'inbox.read': { params: InboxReadParams; result: InboxReadResult }
+  /** Owner-admitted leaf done-card recovery; preview then exact-state confirmation. */
+  'kanban.reopen': { params: KanbanRecoveryParams; result: KanbanRecoveryResult }
   /** Native-owner only: admit the dispatcher's current claim on a kanban task. */
   'kanban.run': { params: KanbanRunParams; result: KanbanRunResult }
+  /** Owner-admitted allocator failure recovery from local dir to dispatcher scratch. */
+  'kanban.workspace_retry': { params: KanbanWorkspaceRetryParams; result: KanbanRecoveryResult }
   'profiles.list': { params: CanonicalProfilesParams; result: CanonicalProfilesResult }
   /** Retire a queued admission; a started one is interrupted in the same call. */
   'prompt.cancel': { params: PromptCancelParams; result: AdmissionStatus }
@@ -7966,7 +7998,9 @@ export const CANONICAL_RPC_METHODS = [
   'image.attach_bytes',
   'inbox.list',
   'inbox.read',
+  'kanban.reopen',
   'kanban.run',
+  'kanban.workspace_retry',
   'profiles.list',
   'prompt.cancel',
   'prompt.history.add',
