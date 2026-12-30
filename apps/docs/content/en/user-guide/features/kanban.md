@@ -1309,8 +1309,15 @@ terminal run must be an allocator `spawn_failed` (or breaker `gave_up` triggered
 by `spawn_failed`), returning to the ready lane. Its exact `workspace: ...` error
 must match the effective failure stamp and an exact-run dispatcher failure event.
 New dispatcher metadata also binds the failed kind/path; mismatches are denied.
-Legacy runs without that metadata still need matching run and event evidence
-containing the exact quoted effective failed path; ambiguous legacy errors refuse.
+Legacy runs without that metadata require the complete Python allocator error
+`workspace: [Errno 13] Permission denied: '<path>'`, with exactly one canonical
+absolute filename equal to the saved directory or a component-bound ancestor.
+`mkdir(parents=True)` can report a denied ancestor (for example `/home/pavlo`
+for `/home/pavlo/workspaces/pbot/.worktrees/pav180-4ab`). No substring/prefix
+matching, traversal normalization or symlink-alias equivalence is used. The
+terminal run's dispatcher failure count/ready-lane metadata must match the task
+and exact-run failure event; its original claimed event must match its claim lock.
+Ambiguous/multiple-path text, unrelated paths and missing provenance refuse.
 A stamp alone, generic auth failure, worker output, manual/sticky/typed hold,
 review continuation, or any executor-start evidence on that run cannot qualify.
 The only guard it may retire is `blocker_auth` caused by that **allocator** error
@@ -1355,6 +1362,62 @@ None authorizes a fallback to direct SQL, a generic patch or execution replay.
 running gateway. Availability requires a separately reviewed release/start of the
 owner and dispatcher containing this code. This patch does not deploy, restart,
 enable a worker policy, enroll a live card or perform a production recovery.
+
+#### Isolated native-socket verification (PR #19 revision)
+
+`tests/gateway/test_kanban_owner_recovery_socket.py` uses the existing
+`test_native_http_auth.daemon` / `hermes_child_env` fixture: a new allowlisted child
+environment, disposable `HOME`/`HERMES_HOME` directories and loopback-only model URL.
+Only that synthetic owner's `kanban.dispatch_in_gateway` and `notify_in_gateway`
+are disabled so confirmation cannot launch a worker. No inherited production
+fence is cleared and no running production owner is contacted.
+
+The actual owner route is the same-user private AF_UNIX control socket's
+`session-ticket` verb (`purpose="interactive"`, exact instance/profile), then
+`connect_gateway(endpoint=...)` → ticket-subprotocol `/api/ws` →
+`GatewayClient.rpc`. The endpoint comes from the fixture's `identify` result;
+there is no auto-start client call or constructed privileged `AuthorityConnection`.
+Non-owner coverage uses the supported forwarded structured login subject
+`auth:v1:["fixture","local","nonowner"]`, not an invented OS UID grant.
+Worker coverage obtains a real `purpose="worker-adoption"` control ticket and
+uses `GatewayClient` on its authenticated WebSocket.
+
+Executed on Linux / Python 3.14.9, starting from
+`3bb1204c8541b164f84c0704a41cfd2f708e8d0c`:
+
+```bash
+HERMES_PYTHON=/home/pavlo/.cache/pav142-proof-3aeda63/.venv/bin/python scripts/run_tests.sh tests/gateway/test_kanban_owner_recovery.py -k 'legacy_eacces_ancestor or legacy_ancestor_denials' --file-retries 0
+# RED, exit 1: 23 passed, 3 failed. Valid ancestor refused; ambiguous prose and
+# two-path error wrongly accepted by the former full-path substring check.
+
+HERMES_PYTHON=/home/pavlo/.cache/pav142-proof-3aeda63/.venv/bin/python scripts/run_tests.sh tests/gateway/test_kanban_owner_recovery.py tests/gateway/test_canonical_wire_contract.py tests/tui_gateway/contracts/test_generated.py -j 3 --file-retries 0
+# GREEN, exit 0: 128 passed, 0 failed (124 recovery cases + 4 contract cases).
+
+# no-tmp: ok — exact executed test command in harness-approved scratch, not a runtime default.
+HERMES_PYTHON=/home/pavlo/.cache/pav142-proof-3aeda63/.venv/bin/python scripts/run_tests.sh tests/gateway/test_kanban_owner_recovery_socket.py --basetemp=/tmp/opencode/pr19-socket-confirm-proof --file-retries 0
+# GREEN, exit 0: 2 passed, 0 failed.
+```
+
+Both methods returned `applied=false` on read-only preview and `applied=true` on
+confirmation; a new ticket/socket replay returned the identical receipt without
+another write. Non-owner and worker-adoption clients each received
+`permission_denied` for both preview and the valid fingerprint-bound confirmation,
+with identical DB dumps.
+The fixture writes `recovery-proof.json` per case under the requested basetemp:
+
+| Method | Synthetic task / terminal run | Synthetic owner instance |
+| --- | --- | --- |
+| `kanban.reopen` | `t_8cd57da6` / `1` | `f9ba01e2701548c9a1e4ce9e35a21631` |
+| `kanban.workspace_retry` | `t_9860edd1` / `9251` | `e8adaf4ae93a4c1ebc60800a811a8c9a` |
+
+The retry fixture reproduces `spawn_failed`, metadata
+`{"failures":1,"retry_status":"ready"}`, matching event/stamp, same assignee,
+`blocker_auth`, no live run, and the reported `home/pavlo` ancestor/workspace
+suffix relocated entirely under its disposable home. The unit suite additionally
+checks a satisfied prerequisite, immutable history, failed-preflight rollback,
+ordinary dispatcher/notification consumption and replay. No executor is started
+by the socket proof; its execution handle was
+`sh_2c86e62ae001e8DeuSNkQPevV2` (test runner), not a production job.
 
 A worktree or branch alone is not a substitute: repo state tells the follow-up worker *what* the code looks like, but not *why* — the decisions, tests run, and files touched live in the parent's structured handoff, not in git. Evidence that didn't exist when the parent completed (e.g. a CI log that failed later) belongs in the new card's **body**.
 

@@ -1,5 +1,6 @@
 """Synthetic-board public ingress contracts for owner-gated same-card recovery."""
 import asyncio
+import errno
 import json
 import os
 import sqlite3
@@ -55,7 +56,7 @@ def seed(board, action):
         original = workspace.resolve_workspace
         try:
             def fail(*args, **kwargs):
-                raise PermissionError(f"synthetic filesystem permission denied: {args[0].workspace_path!r}")
+                raise PermissionError(errno.EACCES, "Permission denied", args[0].workspace_path)
             workspace.resolve_workspace = fail
             result = dispatch.dispatch_once(board.conn, spawn_fn=lambda *a, **k: pytest.fail("allocator failed"),
                                             board="default", failure_limit=1)
@@ -243,8 +244,9 @@ async def test_concurrent_identical_and_conflicting_reuse(board, action):
 
 
 @pytest.mark.asyncio
-async def test_failed_real_preflight_rolls_back_without_retry_or_wake(board, monkeypatch):
-    params = seed(board, "workspace_retry")
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_failed_real_preflight_rolls_back_without_retry_or_wake(board, monkeypatch, legacy):
+    params = legacy_ancestor(board, monkeypatch)[0] if legacy else seed(board, "workspace_retry")
     confirmed = await confirm_params(board, "workspace_retry", params)
     before = dump(board.conn)
     def fail(*a, **kw):
@@ -305,6 +307,9 @@ async def test_legacy_allocator_evidence_and_remote_context_preserved(board):
         metadata = json.loads(board.conn.execute("SELECT metadata FROM task_runs WHERE id=?", (rid,)).fetchone()[0])
         metadata.pop("workspace_failure")
         board.conn.execute("UPDATE task_runs SET metadata=? WHERE id=?", (json.dumps(metadata), rid))
+        error = board.conn.execute("SELECT error FROM task_runs WHERE id=?", (rid,)).fetchone()[0]
+        board.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='gave_up'",
+                           (json.dumps({"error": error, **metadata}), tid))
         board.conn.execute("UPDATE tasks SET body=? WHERE id=?",
                            ("SSH execution context: host=synthetic-remote cwd=/remote/project; keep separate", tid))
     confirmed = await confirm_params(board, "workspace_retry", params)
@@ -401,4 +406,136 @@ async def test_scratch_symlink_refused_without_touching_target(board):
     reply = await rpc(board, "workspace_retry", confirmed)
     assert reply["error"]["data"]["reason"] == "workspace_preflight_failed"
     assert list(outside.iterdir()) == []
+    assert dump(board.conn) == before
+
+
+def legacy_ancestor(board, monkeypatch):
+    """Old allocator's run 9251 shape, wholly inside a disposable home."""
+    ancestor = board.home / "home" / "pavlo"
+    saved = ancestor / "workspaces" / "pbot" / ".worktrees" / "pav180-4ab"
+    task = kb.create_task(board.conn, title="Synthetic legacy ancestor", assignee="default",
+                          tenant="tenant-a", workspace_kind="dir", workspace_path=str(saved))
+    # Reserve the exact reported run number without importing any operator state.
+    board.conn.execute("INSERT OR REPLACE INTO sqlite_sequence(name,seq) VALUES('task_runs',9250)")
+    with monkeypatch.context() as scoped:
+        def denied(*args, **kwargs):
+            raise PermissionError(errno.EACCES, "Permission denied", str(ancestor))
+        scoped.setattr(workspace, "resolve_workspace", denied)
+        dispatch.dispatch_once(board.conn, board="default", failure_limit=3,
+                               spawn_fn=lambda *a, **kw: pytest.fail("allocator reached executor"))
+    run = board.conn.execute("SELECT * FROM task_runs WHERE task_id=?", (task,)).fetchone()
+    assert run["id"] == 9251 and run["outcome"] == "spawn_failed"
+    with kb.write_txn(board.conn):
+        metadata = {"failures": 1, "retry_status": "ready"}
+        board.conn.execute("UPDATE task_runs SET metadata=? WHERE id=9251", (json.dumps(metadata),))
+        board.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='spawn_failed'",
+                           (json.dumps({"error": run["error"], **metadata}), task))
+    assert dispatch.check_respawn_guard(board.conn, task) == "blocker_auth"
+    return {"board": "default", "tenant": "tenant-a", "task_id": task,
+            "request_id": "legacy-9251", "reason": "Synthetic ancestor retry",
+            "expected_run_id": 9251, "dry_run": True, "workspace_kind": "scratch"}, ancestor, saved
+
+
+@pytest.mark.asyncio
+async def test_legacy_eacces_ancestor_preview_confirm_preserves_history(board, monkeypatch):
+    params, ancestor, saved = legacy_ancestor(board, monkeypatch)
+    parent = kb.create_task(board.conn, title="Satisfied prerequisite", assignee="default", tenant="tenant-a")
+    claimed = kb.claim_task(board.conn, parent)
+    assert kb.complete_task(board.conn, parent, result="Synthetic prerequisite satisfied",
+                            expected_run_id=claimed.current_run_id)
+    with kb.write_txn(board.conn):
+        board.conn.execute("INSERT INTO task_links(parent_id,child_id) VALUES(?,?)", (parent, params["task_id"]))
+    before = dump(board.conn)
+    runs = [tuple(r) for r in board.conn.execute("SELECT * FROM task_runs")]
+    confirmed = await confirm_params(board, "workspace_retry", params)
+    assert dump(board.conn) == before
+    reply = await rpc(board, "workspace_retry", confirmed)
+    assert reply["result"]["applied"] is True, reply
+    assert await rpc(board, "workspace_retry", confirmed) == reply
+    assert [tuple(r) for r in board.conn.execute("SELECT * FROM task_runs")] == runs
+    assert not ancestor.exists() and not saved.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "auth", "ambiguous", "two_paths", "sibling", "prefix_collision", "unrelated",
+    "relative", "traversal", "double_slash", "trailing_slash", "saved_traversal", "descendant", "wrong_errno",
+    "symlink", "wrong_outcome", "wrong_event", "wrong_event_run", "wrong_event_error",
+    "wrong_stamp", "wrong_profile", "wrong_metadata", "wrong_event_metadata",
+    "missing_claim", "wrong_claim", "started_event", "started_pid", "started_fingerprint",
+    "wrong_status", "wrong_trigger", "infrastructure", "extra_metadata", "open_run",
+])
+async def test_legacy_ancestor_denials_are_read_only(board, monkeypatch, case):
+    params, ancestor, saved = legacy_ancestor(board, monkeypatch)
+    tid = params["task_id"]
+    errors = {
+        "auth": f"workspace: authentication failed for {str(saved)!r}",
+        "ambiguous": f"workspace: allocator mentioned {str(saved)!r} but failed elsewhere",
+        "two_paths": f"workspace: [Errno 13] Permission denied: {str(ancestor)!r} -> {str(saved)!r}",
+        "sibling": f"workspace: [Errno 13] Permission denied: {str(ancestor / 'sibling')!r}",
+        "prefix_collision": f"workspace: [Errno 13] Permission denied: {str(ancestor)[:-1]!r}",
+        "unrelated": "workspace: [Errno 13] Permission denied: '/unrelated'",
+        "relative": "workspace: [Errno 13] Permission denied: 'home/pavlo'",
+        "traversal": f"workspace: [Errno 13] Permission denied: {str(ancestor / '..' / 'pavlo')!r}",
+        "double_slash": f"workspace: [Errno 13] Permission denied: '{ancestor}//'",
+        "trailing_slash": f"workspace: [Errno 13] Permission denied: '{ancestor}/'",
+        "descendant": f"workspace: [Errno 13] Permission denied: {str(saved / 'child')!r}",
+        "wrong_errno": f"workspace: [Errno 2] No such file or directory: {str(ancestor)!r}",
+    }
+    with kb.write_txn(board.conn):
+        if case in errors:
+            error = errors[case]
+            board.conn.execute("UPDATE task_runs SET error=? WHERE id=9251", (error,))
+            board.conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (error, tid))
+            board.conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='spawn_failed'",
+                               (json.dumps({"error": error, "failures": 1, "retry_status": "ready"}), tid))
+        elif case == "saved_traversal":
+            board.conn.execute("UPDATE tasks SET workspace_path=? WHERE id=?", (str(saved / ".." / saved.name), tid))
+        elif case == "symlink":
+            ancestor.parent.mkdir(parents=True)
+            target = board.home / "alias-target"
+            target.mkdir()
+            ancestor.symlink_to(target, target_is_directory=True)
+        elif case == "wrong_outcome":
+            board.conn.execute("UPDATE task_runs SET outcome='failed' WHERE id=9251")
+        elif case == "wrong_status":
+            board.conn.execute("UPDATE task_runs SET status='done' WHERE id=9251")
+        elif case == "open_run":
+            board.conn.execute("UPDATE task_runs SET ended_at=NULL WHERE id=9251")
+        elif case == "wrong_trigger":
+            board.conn.execute("UPDATE task_runs SET status='gave_up',outcome='gave_up',metadata=? WHERE id=9251",
+                               (json.dumps({"failures": 1, "retry_status": "ready", "trigger_outcome": "failed"}),))
+        elif case in ("infrastructure", "extra_metadata"):
+            extra = {"infrastructure": True} if case == "infrastructure" else {"unrelated": "evidence"}
+            board.conn.execute("UPDATE task_runs SET metadata=? WHERE id=9251",
+                               (json.dumps({"failures": 1, "retry_status": "ready", **extra}),))
+        elif case.startswith("wrong_event"):
+            updates = {
+                "wrong_event": ("kind", "failed"),
+                "wrong_event_run": ("run_id", None),
+                "wrong_event_error": ("payload", json.dumps({"error": "other"})),
+                "wrong_event_metadata": ("payload", json.dumps({
+                    "error": str(PermissionError(13, "Permission denied", str(ancestor))),
+                    "failures": 2, "retry_status": "ready"})),
+            }
+            column, value = updates[case]
+            board.conn.execute(f"UPDATE task_events SET {column}=? WHERE task_id=? AND kind='spawn_failed'", (value, tid))
+        elif case == "wrong_stamp":
+            board.conn.execute("UPDATE tasks SET last_failure_error='other' WHERE id=?", (tid,))
+        elif case == "wrong_profile":
+            board.conn.execute("UPDATE task_runs SET profile='other' WHERE id=9251")
+        elif case == "wrong_metadata":
+            board.conn.execute("UPDATE task_runs SET metadata='{\"retry_status\":\"ready\"}' WHERE id=9251")
+        elif case == "missing_claim":
+            board.conn.execute("DELETE FROM task_events WHERE task_id=? AND kind='claimed'", (tid,))
+        elif case == "wrong_claim":
+            board.conn.execute("UPDATE task_runs SET claim_lock='unrelated' WHERE id=9251")
+        elif case == "started_event":
+            kb._append_event(board.conn, tid, "spawned", {}, run_id=9251)
+        else:
+            column = {"started_pid": "worker_pid", "started_fingerprint": "worker_started_at"}[case]
+            board.conn.execute(f"UPDATE task_runs SET {column}=123 WHERE id=9251")
+    before = dump(board.conn)
+    reply = await rpc(board, "workspace_retry", params)
+    assert "error" in reply, reply
     assert dump(board.conn) == before

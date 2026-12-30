@@ -1,8 +1,10 @@
 """Transaction-bound, immutable recovery receipts and dispatcher-consumed wake outbox."""
+import ast
 import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
 
 from agent.estop import is_engaged
 from hermes_cli import kanban_db as kb
@@ -60,6 +62,49 @@ def _idle(conn, task):
         raise AuthorityRefusal("live_run")
 
 
+def _canonical_path(value):
+    if not isinstance(value, str) or any(ord(c) < 32 for c in value):
+        return None
+    path = Path(value)
+    try:
+        # Do not normalize traversal, redundant separators or symlink aliases into evidence.
+        if path.is_absolute() and str(path) == value and str(path.resolve()) == value:
+            return path
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _legacy_allocator_failure(task, run, metadata, events):
+    prefix = "workspace: [Errno 13] Permission denied: "
+    if not run["error"].startswith(prefix):
+        return False
+    literal = run["error"][len(prefix):]
+    try:
+        failed = ast.literal_eval(literal)
+    except (ValueError, SyntaxError):
+        return False
+    # One complete Python OSError filename, not prose, multiple paths or a truncated message.
+    if not isinstance(failed, str) or repr(failed) != literal:
+        return False
+    saved, failed = _canonical_path(task["workspace_path"]), _canonical_path(failed)
+    failures = metadata.get("failures")
+    keys = {"failures", "retry_status"}
+    if run["outcome"] == "gave_up":
+        keys |= {"trigger_outcome", "effective_limit", "limit_source"}
+    if (saved is None or failed is None or (failed != saved and failed not in saved.parents)
+            or type(failures) is not int or failures <= 0
+            or failures != task["consecutive_failures"] or set(metadata) != keys):
+        return False
+    claimed = any(e["kind"] == "claimed"
+                  and kb._json_dict(e["payload"]).get("lock") == run["claim_lock"]
+                  and run["claim_lock"] is not None for e in events)
+    recorded = any(e["kind"] == run["outcome"]
+                   and kb._json_dict(e["payload"]) == {"error": run["error"], **metadata}
+                   for e in events)
+    return claimed and recorded
+
+
 def _workspace_failure(snapshot):
     task, runs = snapshot["task"], snapshot["runs"]
     if not runs:
@@ -75,11 +120,14 @@ def _workspace_failure(snapshot):
             or run["outcome"] not in ("spawn_failed", "gave_up")
             or (run["outcome"] == "gave_up" and metadata.get("trigger_outcome") != "spawn_failed")
             or metadata.get("retry_status") != "ready"
+            or run["status"] != run["outcome"] or run["ended_at"] is None
+            or run["worker_pid"] is not None or run["worker_started_at"] is not None
             or (evidence is not None and evidence != expected)):
         raise AuthorityRefusal("workspace_failure_required")
     if run["profile"] != task["assignee"]:
         raise AuthorityRefusal("workspace_failure_required")
-    if evidence is None and repr(task["workspace_path"]) not in error:
+    events = [e for e in snapshot["events"] if e["run_id"] == run["id"]]
+    if evidence is None and not _legacy_allocator_failure(task, run, metadata, events):
         raise AuthorityRefusal("workspace_failure_required")
     # Older dispatchers did not include workspace_failure metadata. Their exact-run
     # allocator error AND matching failure event still distinguish this from an

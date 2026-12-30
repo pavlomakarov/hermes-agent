@@ -19,7 +19,7 @@ from tests.fixtures.child_env import hermes_child_env
 
 
 @contextmanager
-def daemon(tmp_path):
+def daemon(tmp_path, *, config_overrides=None):
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700, exist_ok=True)
     user.mkdir(exist_ok=True)
@@ -33,6 +33,7 @@ def daemon(tmp_path):
         'model': {'provider': 'custom', 'default': 'native-http-fixture',
                   'base_url': 'http://127.0.0.1:1/v1'},
         'auxiliary': {'title_generation': {'enabled': False}},
+        **(config_overrides or {}),
     }))
     root = Path(__file__).resolve().parents[2]
     env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
