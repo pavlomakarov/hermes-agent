@@ -1,0 +1,3 @@
+name: delegate-nudge
+version: 1.0.0
+description: Reminds the main agent to delegate after many tool calls without delegate_task. Never blocks.

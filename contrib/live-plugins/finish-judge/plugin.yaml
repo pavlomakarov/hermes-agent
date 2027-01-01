@@ -1,0 +1,3 @@
+name: finish-judge
+version: 1.0.0
+description: "PAV-157: decision-model check that sends the agent back to work when it stops before finishing in-scope steps (pre_verify, fail-open)."
