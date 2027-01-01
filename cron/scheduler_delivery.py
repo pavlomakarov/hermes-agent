@@ -678,6 +678,9 @@ def _resolve_single_delivery_target(
                 "chat_id": str(origin["chat_id"]),
                 "thread_id": _origin_delivery_thread(origin),
                 "_resolved_from": "origin",  # provenance for _target_mirror_eligible
+                # Gateway-captured parent of the origin thread: lets a parent-channel route serve it.
+                # Only the origin target carries it; a user-written target never does (#147602).
+                **({"parent_chat_id": str(origin["parent_chat_id"])} if origin.get("parent_chat_id") else {}),
             }
         # No origin (API/script job): fall back to a home channel instead of silently dropping. A saved
         # home ranked ahead of the one chosen but whose plugin is not loaded is reported, not skipped silently.

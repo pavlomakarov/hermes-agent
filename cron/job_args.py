@@ -107,6 +107,8 @@ def _origin_from_env(
         # Workspace/server scope (Slack team, Discord guild...): Slack session keys embed it,
         # so a continuable cron seed built without it would never resolve a scoped reply.
         "scope_id": get_session_env("HERMES_SESSION_SCOPE_ID") or None,
+        # Parent channel of a thread: a profile routed by that channel may deliver into the thread.
+        "parent_chat_id": get_session_env("HERMES_SESSION_PARENT_CHAT_ID") or None,
     }
 
 

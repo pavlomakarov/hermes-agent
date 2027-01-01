@@ -550,3 +550,61 @@ def test_shared_route_adapters_observes_live_reconnect_hot_add_and_drop_mid_run(
         assert selected(sat_view, Platform.DISCORD) is None
     finally:
         reset_hermes_home_override(token)
+
+
+def _route(profile, **kw):
+    return ProfileRoute(name=f"{profile}-{kw}", platform="discord", profile=profile, **kw)
+
+
+def _origin_job(thread="T1", parent="C1", deliver="origin"):
+    origin = {"platform": "discord", "chat_id": thread, "thread_id": thread}
+    if parent:
+        origin["parent_chat_id"] = parent
+    return {"id": "a7ae1520356c", "name": "brief", "deliver": deliver, "origin": origin}
+
+
+def _deliver_with(job, routes, dispatch_routes=None):
+    primary = _primary_adapter()
+    shared = SharedRouteAdapters({Platform.DISCORD: primary}, routes, dispatch_routes=dispatch_routes or routes)
+    error, _ = _run(job, shared)
+    return error, primary.sent
+
+
+def test_parent_channel_route_delivers_into_the_origin_thread():
+    error, sent = _deliver_with(_origin_job(), [_route("fitness", guild_id="G1", chat_id="C1")])
+    assert error is None, error
+    assert sent == ["T1"]
+
+
+def test_parent_channel_route_refuses_threads_it_does_not_own():
+    mine = _route("fitness", chat_id="C1")
+    pinned = _route("other", chat_id="C1", thread_id="T1")
+    refused = [
+        (_origin_job(), [mine], [mine, pinned]),  # thread pinned to another profile
+        (_origin_job(parent="C2"), [mine], [mine]),  # thread of an unrouted channel
+        (_origin_job(parent=None), [mine], [mine]),  # no captured parent
+        (_origin_job(deliver="discord:C1:T9"), [mine], [mine]),  # routed chat, foreign thread
+        (_origin_job(deliver="discord:T9"), [mine], [mine]),  # foreign thread written by hand
+        (_origin_job(), [_route("fitness", chat_id="C1", thread_id="T2")], None),  # route pins another thread
+    ]
+    for job, routes, dispatch in refused:
+        error, sent = _deliver_with(job, routes, dispatch)
+        assert error is not None, job
+        assert sent == [], job
+
+
+def test_parent_in_target_never_opens_a_foreign_thread():
+    shared = SharedRouteAdapters({Platform.DISCORD: object()}, [_route("fitness", chat_id="C1")],
+                                 dispatch_routes=[_route("fitness", chat_id="C1")])
+    assert not shared.serves(Platform.DISCORD, {"chat_id": "C1", "thread_id": "T9", "parent_chat_id": "C1"})
+
+
+def test_origin_captures_the_parent_channel():
+    from cron.job_args import _origin_from_env
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    tokens = set_session_vars(platform="discord", chat_id="T1", thread_id="T1", parent_chat_id="C1")
+    try:
+        assert _origin_from_env()["parent_chat_id"] == "C1"
+    finally:
+        clear_session_vars(tokens)
