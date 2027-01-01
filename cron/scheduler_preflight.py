@@ -419,6 +419,11 @@ class SharedRouteAdapters:
         # A thread the route does not pin is target-exact only where thread ids live inside the
         # chat; elsewhere (Discord, Feishu) the adapter sends to the thread id alone, so a routed
         # chat_id plus a foreign thread_id would reach any thread the bot sees (#147602).
+        # The exception is the job's own origin thread: there chat_id IS the thread and its parent was
+        # captured by the gateway, so a route on the parent channel covers it as it does inbound.
+        parent_chat_id = target.get("parent_chat_id")
+        parent_chat_id = str(parent_chat_id) if parent_chat_id else None
+        origin_thread = bool(parent_chat_id) and chat_id == thread_id
         thread_escapes = bool(thread_id) and platform_key not in _CHAT_SCOPED_THREAD_PLATFORMS
         for route in self._routes:
             if str(route.platform).lower() != platform_key:
@@ -426,11 +431,13 @@ class SharedRouteAdapters:
             if not (route.chat_id or route.thread_id or route.user_id):
                 continue  # guild-only routes are not target-exact
             if thread_escapes and route.thread_id != thread_id:
-                continue
+                if route.thread_id or not origin_thread:
+                    continue
             route_user_id = (
                 str(chat_id) if route.user_id and platform_key == "telegram" else None
             )
-            matched = dict(guild_id=route.guild_id, chat_id=chat_id, thread_id=thread_id, user_id=route_user_id)
+            matched = dict(guild_id=route.guild_id, chat_id=chat_id, thread_id=thread_id,
+                           parent_chat_id=parent_chat_id, user_id=route_user_id)
             if not route.matches(str(route.platform), **matched):
                 continue
             if self._dispatch_winner(route, matched, platform_key).profile == route.profile:
