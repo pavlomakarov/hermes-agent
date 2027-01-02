@@ -131,6 +131,7 @@ async def run_task(connection, params):
             # now; a reclaimed/closed task never reaches resume/submit.
             marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                   (params['task_id'], params['run_id'])).fetchone()
+            task = kb.get_task(conn, params['task_id'])
             if marker:
                 if json.loads(marker[0])['session_id'] != ref.session_id:
                     raise AuthorityRefusal('stale_kanban_claim')
@@ -142,8 +143,41 @@ async def run_task(connection, params):
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
                     run_id=task.current_run_id)
+            if not (task and task.status == 'running' and task.current_run_id == params['run_id']
+                    and task.claim_lock == params['claim_lock']):
+                raise AuthorityRefusal('stale_kanban_claim')
+            return ServerValidatedClaim(worker_id=str(authority.profile_id), board=context['board'],
+                task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
     from gateway.session_runtime_workers import tracked_write
-    await tracked_write(authority, admit_claim)
+    from gateway.session_kanban_claim_bridge import (
+        ServerValidatedClaim, preflight_and_build,
+    )
+    # Returned only by the successful tracked transaction; never reconstructed from request input.
+    admitted_claim = await tracked_write(authority, admit_claim)
+    # These are private server-side connection bindings; absent/false means no opt-in.
+    required = getattr(connection, 'kanban_private_context_required', False) is True
+    if required:
+        resolver = getattr(connection, 'kanban_enrollment_resolver', None)
+        if not callable(resolver):
+            from gateway.session_kanban_claim_bridge import CapabilityBlocker
+            raise CapabilityBlocker('enrollment_unavailable')
+        try:
+            enrollment, route = resolver(admitted_claim)
+        except Exception as exc:
+            from gateway.session_kanban_claim_bridge import CapabilityBlocker
+            raise CapabilityBlocker('enrollment_unavailable') from exc
+        _build_result, run_receipt = preflight_and_build(
+            claim=admitted_claim, enrollment=enrollment, route=route)
+
+        def persist_preflight_receipt():
+            with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+                task = kb.get_task(conn, params['task_id'])
+                if not (task and task.status == 'running' and task.current_run_id == params['run_id']
+                        and task.claim_lock == params['claim_lock']):
+                    raise AuthorityRefusal('stale_kanban_claim')
+                kb._append_event(conn, task.id, 'private_context_preflight', asdict(run_receipt),
+                                 run_id=task.current_run_id)
+        await tracked_write(authority, persist_preflight_receipt)
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.

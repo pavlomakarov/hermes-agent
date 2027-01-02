@@ -84,7 +84,7 @@ def kanban_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(run, '_hermes_home', tmp_path)
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(tmp_path))
 
-    def build(config):
+    def build(config, kanban_enrollment_registry=None):
         (tmp_path / 'config.yaml').write_text(json.dumps(config))
         kb.create_board('owned')
         with closing(connect(board='owned')) as conn:
@@ -98,7 +98,8 @@ def kanban_owner(tmp_path, monkeypatch):
         connection = AuthorityConnection(authority, object(), {
             'user_id': 'owner', 'provider': 'local', 'profile_id': authority.profile_id,
             'instance_id': authority.instance_id, 'native_bootstrap': True,
-            'capabilities': ['session:create', 'session:read', 'session:submit', 'session:control']})
+            'capabilities': ['session:create', 'session:read', 'session:submit', 'session:control']},
+            kanban_enrollment_registry=kanban_enrollment_registry)
 
         async def close():
             await connection.close()
