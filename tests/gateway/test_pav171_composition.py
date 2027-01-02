@@ -1,54 +1,213 @@
-"""Fixture-only PAV-171 composition at run_task's successful tracked admission boundary."""
+"""PAV-171 offline dispatcher preflight contract at the trusted post-admit boundary."""
 import asyncio
 from hashlib import sha256
-from dataclasses import replace
+
 import pytest
-from gateway.session_kanban_claim_bridge import Enrollment, ContractDenied
-from persistence.core.errors import AuthorityRefusal
+
+from gateway.session_kanban_claim_bridge import (
+    CapabilityBlocker,
+    Enrollment,
+    ServerValidatedClaim,
+    preflight_and_build,
+)
 from tests.gateway.test_kanban_finite_admission import kanban_owner, _CONFIG
 
-def _enrollment(claim):
-    payload = b"fixture-only-immutable-enrollment"
-    return Enrollment(claim.worker_id, claim.board, claim.task_id, claim.run_id, "fixture-tenant", sha256(payload).hexdigest(), payload)
-class FakeBridge:
-    def __init__(self): self.calls = []
-    def build_enrolled_private_context(self, *, claim, enrollment):
-        self.calls.append((claim, enrollment)); return {"fixture": True}
 
-def test_scoped_preflight_without_injected_resolver_refuses(kanban_owner):
-    owner = kanban_owner(_CONFIG); owner.connection.kanban_private_context_required = True
-    async def run():
-        try:
-            from gateway.session_kanban import run_task
-            with pytest.raises(AuthorityRefusal) as exc: await run_task(owner.connection, owner.params)
-            assert exc.value.reason == "kanban_private_context_unavailable"
-        finally: await owner.close()
-    asyncio.run(run())
+class FakeRawRoute:
+    def __init__(self, payload):
+        self.payload = payload
+        self.gets = []
+        self.builds = []
 
-def test_typed_enrollment_and_fake_bridge_are_called_only_after_admission(kanban_owner):
-    owner = kanban_owner(_CONFIG); owner.connection.kanban_private_context_required = True
-    bridge = FakeBridge(); captured = []
-    def resolver(claim): captured.append(claim); return _enrollment(claim), bridge
+    def list_objects(self, **_kwargs):
+        raise PermissionError("LIST denied by design")
+
+    def get_object_exact(self, *, object_key):
+        self.gets.append(object_key)
+        return self.payload
+
+    def raw_tar_body(self, *, object_bytes):
+        return b"raw-tar:" + object_bytes
+
+    def build_raw(self, *, endpoint_id, body):
+        self.builds.append((endpoint_id, body))
+        return {"accepted": True}
+
+
+class UrlOnlyRoute:
+    def __init__(self, payload):
+        self.payload = payload
+        self.gets = []
+        self.builds = []
+
+    def list_objects(self, **_kwargs):
+        raise PermissionError("LIST denied by design")
+
+    def get_object_exact(self, *, object_key):
+        self.gets.append(object_key)
+        return self.payload
+
+    def build_from_url(self, *, endpoint_id, url):
+        self.builds.append((endpoint_id, url))
+        return {"accepted": True}
+
+
+def _enrollment(claim, payload=b"pinned context bytes", **overrides):
+    values = dict(
+        worker_id=claim.worker_id,
+        board=claim.board,
+        task_id=claim.task_id,
+        run_id=claim.run_id,
+        tenant="tenant-test",
+        pin_sha256=sha256(payload).hexdigest(),
+        payload=payload,
+        claim_lock=claim.claim_lock,
+        object_key="private/build-context.tar",
+        service_identity="svc-omv",
+        endpoint_id=2,
+    )
+    values.update(overrides)
+    return Enrollment(**values)
+
+
+def test_dispatcher_preflight_builds_on_same_worker_route_and_persists_sanitized_receipt(kanban_owner):
+    owner = kanban_owner(_CONFIG)
+    owner.connection.kanban_private_context_required = True
+    route = FakeRawRoute(b"pinned context bytes")
+    captured = []
+
+    def resolver(claim):
+        captured.append(claim)
+        return _enrollment(claim), route
+
     owner.connection.kanban_enrollment_resolver = resolver
+
     async def run():
         try:
             from gateway.session_kanban import run_task
             return await run_task(owner.connection, owner.params)
-        finally: await owner.close()
+        finally:
+            await owner.close()
+
     result = asyncio.run(run())
     assert result["session_id"]
-    assert len(captured) == len(bridge.calls) == 1 and bridge.calls[0][0] is captured[0]
-    assert (captured[0].task_id, captured[0].run_id, captured[0].claim_lock) == (owner.params["task_id"], owner.params["run_id"], owner.params["claim_lock"])
+    assert len(captured) == 1
+    assert route.gets == ["private/build-context.tar"]
+    assert route.builds == [(2, b"raw-tar:pinned context bytes")]
+    from contextlib import closing
+    from hermes_cli.kanban_db_connect import connect
+    with closing(connect(board='owned')) as conn:
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='private_context_preflight'",
+            (owner.params["task_id"], owner.params["run_id"]),
+        ).fetchone()
+    assert event is not None
+    receipt = __import__("json").loads(event[0])
+    assert receipt == {
+        "run_id": owner.params["run_id"],
+        "object_sha256": sha256(b"pinned context bytes").hexdigest(),
+        "service_identity": "svc-omv",
+        "endpoint_id": 2,
+        "get_verified": True,
+        "raw_body_supported": True,
+        "build_submitted": True,
+    }
+    assert "payload" not in receipt and "object_key" not in receipt
 
-def test_enrollment_mismatch_fails_closed_before_resume_or_submit(kanban_owner):
-    owner = kanban_owner(_CONFIG); owner.connection.kanban_private_context_required = True; bridge = FakeBridge()
-    def resolver(claim): return replace(_enrollment(claim), run_id=claim.run_id + 1), bridge
-    owner.connection.kanban_enrollment_resolver = resolver
+
+def test_preflight_is_default_disabled(kanban_owner):
+    owner = kanban_owner(_CONFIG)
+
     async def run():
         try:
             from gateway.session_kanban import run_task
-            with pytest.raises(ContractDenied): await run_task(owner.connection, owner.params)
-            assert bridge.calls == []
-            assert not owner.authority.persistence.admissions.list(session_id="owner-session", pending_only=False)
-        finally: await owner.close()
+            return await run_task(owner.connection, owner.params)
+        finally:
+            await owner.close()
+
+    assert asyncio.run(run())["session_id"]
+
+
+def test_enabled_preflight_without_server_enrollment_source_blocks(kanban_owner):
+    owner = kanban_owner(_CONFIG)
+    owner.connection.kanban_private_context_required = True
+
+    async def run():
+        try:
+            from gateway.session_kanban import run_task
+            with pytest.raises(CapabilityBlocker) as exc:
+                await run_task(owner.connection, owner.params)
+            assert exc.value.capability == "enrollment_unavailable"
+        finally:
+            await owner.close()
+
     asyncio.run(run())
+
+
+def test_exact_get_allows_get_when_list_is_denied_and_build_uses_raw_body():
+    claim = ServerValidatedClaim(
+        "worker", "board", "task", 7, "lock"
+    )
+    route = FakeRawRoute(b"pinned context bytes")
+    with pytest.raises(PermissionError):
+        route.list_objects()
+    result, receipt = preflight_and_build(claim=claim, enrollment=_enrollment(claim), route=route)
+    assert result["accepted"] is True
+    assert route.gets == ["private/build-context.tar"]
+    assert route.builds == [(2, b"raw-tar:pinned context bytes")]
+    assert receipt.get_verified and receipt.build_submitted
+
+
+@pytest.mark.parametrize(
+    ("changes", "capability"),
+    [
+        ({"service_identity": "other"}, "service_identity"),
+        ({"endpoint_id": 3}, "endpoint"),
+    ],
+)
+def test_wrong_identity_or_endpoint_blocks_before_get_or_build(changes, capability):
+    claim = ServerValidatedClaim(
+        "worker", "board", "task", 7, "lock"
+    )
+    route = FakeRawRoute(b"pinned context bytes")
+    with pytest.raises(CapabilityBlocker) as exc:
+        preflight_and_build(claim=claim, enrollment=_enrollment(claim, **changes), route=route)
+    assert exc.value.capability == capability
+    assert route.gets == route.builds == []
+
+
+def test_wrong_exact_get_hash_blocks_without_build():
+    claim = ServerValidatedClaim(
+        "worker", "board", "task", 7, "lock"
+    )
+    route = FakeRawRoute(b"changed bytes")
+    with pytest.raises(CapabilityBlocker) as exc:
+        preflight_and_build(claim=claim, enrollment=_enrollment(claim), route=route)
+    assert exc.value.capability == "object_hash_mismatch"
+    assert route.builds == []
+
+
+def test_url_only_route_and_missing_raw_helper_block_before_build():
+    claim = ServerValidatedClaim(
+        "worker", "board", "task", 7, "lock"
+    )
+    route = UrlOnlyRoute(b"pinned context bytes")
+    with pytest.raises(CapabilityBlocker) as exc:
+        preflight_and_build(claim=claim, enrollment=_enrollment(claim), route=route)
+    assert exc.value.capability == "raw_body_route_unavailable"
+    assert route.gets == route.builds == []
+
+
+def test_denial_is_not_retried_unchanged_but_updated_pin_can_proceed():
+    claim = ServerValidatedClaim(
+        "worker", "board", "task", 7, "lock"
+    )
+    route = FakeRawRoute(b"updated context bytes")
+    old = _enrollment(claim)
+    with pytest.raises(CapabilityBlocker):
+        preflight_and_build(claim=claim, enrollment=old, route=route)
+    assert route.gets == [old.object_key] and route.builds == []
+    updated = _enrollment(claim, payload=b"updated context bytes")
+    _, receipt = preflight_and_build(claim=claim, enrollment=updated, route=route)
+    assert route.gets == [old.object_key, updated.object_key]
+    assert len(route.builds) == 1 and receipt.object_sha256 == updated.pin_sha256
