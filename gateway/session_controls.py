@@ -14,6 +14,7 @@ from gateway.config import Platform
 from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, SUBSCRIPTION_REQUIRED, SessionActor, SessionRef, Submission,
 )
+from gateway.session_kanban_claim_bridge import DeploymentEnrollmentRegistry
 from gateway.session_llm_oneshot import DeferredReply
 from gateway.session_persistence import authority_persistence
 from hermes_constants import profile_name_for_home
@@ -210,11 +211,21 @@ def _retire_sibling(old):
 
 
 class AuthorityConnection:
-    def __init__(self, authority, transport, identity, *, operator=False, kanban_enrollment_registry=None):
+    def __init__(
+        self,
+        authority,
+        transport,
+        identity,
+        *,
+        operator=False,
+        kanban_enrollment_registry: DeploymentEnrollmentRegistry | None = None,
+    ):
+        if (kanban_enrollment_registry is not None
+                and type(kanban_enrollment_registry) is not DeploymentEnrollmentRegistry):
+            raise TypeError('kanban_enrollment_registry must be a DeploymentEnrollmentRegistry')
         self.authority = authority
         self.transport = transport
         # Opt-in only: deployment-owned registry is never inferred from request/task data.
-        # It must expose resolve(admitted_claim) and return (Enrollment, PrivateBuildRoute).
         self._kanban_enrollment_registry = kanban_enrollment_registry
         self.kanban_private_context_required = kanban_enrollment_registry is not None
         self.kanban_enrollment_resolver = (

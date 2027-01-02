@@ -2,10 +2,13 @@
 import asyncio
 from hashlib import sha256
 
+from typing import cast
+
 import pytest
 
 from gateway.session_kanban_claim_bridge import (
     CapabilityBlocker,
+    DeploymentEnrollmentRegistry,
     Enrollment,
     ServerValidatedClaim,
     preflight_and_build,
@@ -58,7 +61,7 @@ def _enrollment(claim, payload=b"pinned context bytes", **overrides):
         board=claim.board,
         task_id=claim.task_id,
         run_id=claim.run_id,
-        tenant="tenant-test",
+        tenant="",
         pin_sha256=sha256(payload).hexdigest(),
         payload=payload,
         claim_lock=claim.claim_lock,
@@ -79,7 +82,7 @@ def test_dispatcher_preflight_builds_on_same_worker_route_and_persists_sanitized
             captured.append(claim)
             return _enrollment(claim), route
 
-    owner = kanban_owner(_CONFIG, Registry())
+    owner = kanban_owner(_CONFIG, DeploymentEnrollmentRegistry(Registry().resolve))
     assert owner.connection.kanban_private_context_required is True
 
     async def run():
@@ -113,6 +116,51 @@ def test_dispatcher_preflight_builds_on_same_worker_route_and_persists_sanitized
         "build_submitted": True,
     }
     assert "payload" not in receipt and "object_key" not in receipt
+
+
+def test_typed_registry_rejects_enrollment_for_different_claim_before_transport():
+    claim = ServerValidatedClaim("worker", "board", "task", 7, "lock")
+    route = FakeRawRoute(b"pinned context bytes")
+    enrollment = _enrollment(claim, claim_lock="different-lock")
+    registry = DeploymentEnrollmentRegistry(lambda _claim: (enrollment, route))
+
+    with pytest.raises(CapabilityBlocker) as exc:
+        registry.resolve(claim)
+
+    assert exc.value.capability == "run_binding_mismatch"
+    assert route.gets == route.builds == []
+    field_name = "run_id"
+    with pytest.raises((AttributeError, TypeError)):
+        setattr(claim, field_name, 8)
+
+
+def test_tenant_scoped_enrollment_fails_closed_without_tenant_on_claim():
+    claim = ServerValidatedClaim("worker", "board", "task", 7, "lock")
+    route = FakeRawRoute(b"pinned context bytes")
+    enrollment = _enrollment(claim, tenant="tenant-a")
+    registry = DeploymentEnrollmentRegistry(lambda _claim: (enrollment, route))
+
+    with pytest.raises(CapabilityBlocker) as exc:
+        registry.resolve(claim)
+    assert exc.value.capability == "tenant_binding_unsupported"
+    assert route.gets == route.builds == []
+
+    with pytest.raises(CapabilityBlocker) as exc:
+        preflight_and_build(claim=claim, enrollment=enrollment, route=route)
+    assert exc.value.capability == "tenant_binding_unsupported"
+    assert route.gets == route.builds == []
+
+
+def test_typed_registry_rejects_non_claim_input_without_calling_provider():
+    def never_resolve(_claim: ServerValidatedClaim) -> tuple[Enrollment, FakeRawRoute]:
+        raise AssertionError("untrusted input reached deployment provider")
+
+    registry = DeploymentEnrollmentRegistry(never_resolve)
+
+    with pytest.raises(CapabilityBlocker) as exc:
+        registry.resolve(cast(ServerValidatedClaim, {"run_id": 7}))
+
+    assert exc.value.capability == "untrusted_claim"
 
 
 def test_preflight_is_default_disabled(kanban_owner):

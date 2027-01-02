@@ -1,7 +1,7 @@
 """PAV-171 run-scoped private OMV build contract; no live adapter is registered here."""
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Protocol, Mapping, Any
+from typing import Protocol, Mapping, Any, Callable
 
 
 class ContractDenied(RuntimeError):
@@ -31,6 +31,7 @@ class Enrollment:
     board: str
     task_id: str
     run_id: int
+    # The admitted claim currently has no tenant field; only the tenantless contract is supported.
     tenant: str
     pin_sha256: str
     payload: bytes
@@ -61,6 +62,55 @@ class PrivateBuildRoute(Protocol):
     def build_raw(self, *, endpoint_id: int, body: bytes) -> Mapping[str, Any]: ...
 
 
+@dataclass(frozen=True)
+class DeploymentEnrollmentRegistry:
+    """Typed, immutable injection point for a deployment-owned enrollment resolver.
+
+    The registry itself performs no I/O. The trusted callback is given only the immutable,
+    database-validated claim produced after admission; its result must bind to that exact run.
+    """
+
+    resolver: Callable[[ServerValidatedClaim], tuple[Enrollment, PrivateBuildRoute]]
+
+    def resolve(self, claim: ServerValidatedClaim) -> tuple[Enrollment, PrivateBuildRoute]:
+        if (
+            type(claim) is not ServerValidatedClaim
+            or type(claim.run_id) is not int
+            or claim.run_id <= 0
+            or any(
+                type(value) is not str or not value
+                for value in (
+                    claim.worker_id, claim.board, claim.task_id, claim.claim_lock
+                )
+            )
+        ):
+            raise CapabilityBlocker("untrusted_claim")
+        try:
+            enrollment, route = self.resolver(claim)
+        except CapabilityBlocker:
+            raise
+        except Exception as exc:
+            raise CapabilityBlocker("enrollment_unavailable") from exc
+        if type(enrollment) is not Enrollment:
+            raise CapabilityBlocker("untrusted_enrollment")
+        if (
+            enrollment.worker_id != claim.worker_id
+            or enrollment.board != claim.board
+            or enrollment.task_id != claim.task_id
+            or type(enrollment.run_id) is not int
+            or enrollment.run_id != claim.run_id
+            or enrollment.claim_lock != claim.claim_lock
+        ):
+            raise CapabilityBlocker("run_binding_mismatch")
+        if type(enrollment.tenant) is not str or enrollment.tenant != "":
+            raise CapabilityBlocker("tenant_binding_unsupported")
+        if not all(callable(getattr(route, name, None)) for name in (
+            "get_object_exact", "raw_tar_body", "build_raw"
+        )):
+            raise CapabilityBlocker("route_unavailable")
+        return enrollment, route
+
+
 def preflight_and_build(
     *, claim: ServerValidatedClaim, enrollment: Enrollment, route: PrivateBuildRoute
 ) -> tuple[Mapping[str, Any], PreflightReceipt]:
@@ -83,6 +133,8 @@ def preflight_and_build(
         or claim.claim_lock != enrollment.claim_lock
     ):
         raise CapabilityBlocker("run_binding_mismatch")
+    if type(enrollment.tenant) is not str or enrollment.tenant != "":
+        raise CapabilityBlocker("tenant_binding_unsupported")
     if enrollment.service_identity != "svc-omv":
         raise CapabilityBlocker("service_identity")
     if type(enrollment.endpoint_id) is not int or enrollment.endpoint_id != 2:
