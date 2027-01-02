@@ -71,16 +71,16 @@ def _enrollment(claim, payload=b"pinned context bytes", **overrides):
 
 
 def test_dispatcher_preflight_builds_on_same_worker_route_and_persists_sanitized_receipt(kanban_owner):
-    owner = kanban_owner(_CONFIG)
-    owner.connection.kanban_private_context_required = True
     route = FakeRawRoute(b"pinned context bytes")
     captured = []
 
-    def resolver(claim):
-        captured.append(claim)
-        return _enrollment(claim), route
+    class Registry:
+        def resolve(self, claim):
+            captured.append(claim)
+            return _enrollment(claim), route
 
-    owner.connection.kanban_enrollment_resolver = resolver
+    owner = kanban_owner(_CONFIG, Registry())
+    assert owner.connection.kanban_private_context_required is True
 
     async def run():
         try:
@@ -117,6 +117,8 @@ def test_dispatcher_preflight_builds_on_same_worker_route_and_persists_sanitized
 
 def test_preflight_is_default_disabled(kanban_owner):
     owner = kanban_owner(_CONFIG)
+    assert owner.connection.kanban_private_context_required is False
+    assert owner.connection.kanban_enrollment_resolver is None
 
     async def run():
         try:
